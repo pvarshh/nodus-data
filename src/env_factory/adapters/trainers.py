@@ -115,21 +115,65 @@ def parse_text_action(action_text: str) -> Action:
     return Action.model_validate(data)
 
 
-class SkyRLTextEnvAdapter:
+try:
+    from skyrl_gym.envs.base_text_env import BaseTextEnv as _SkyRLBaseTextEnv
+except ImportError:  # pragma: no cover - optional upstream skyrl-gym dependency
+    _SkyRLBaseTextEnv = object  # type: ignore[misc,assignment]
+
+
+class SkyRLTextEnvAdapter(_SkyRLBaseTextEnv):  # type: ignore[misc]
     """SkyRL BaseTextEnv-compatible text-in/text-out multi-turn environment wrapper.
 
-    Matches SkyRL's `init()`, `step(action: str) -> BaseTextEnvStepOutput`, `close()`, `get_metrics()`.
+    Inherits from ``skyrl_gym.envs.base_text_env.BaseTextEnv`` when ``skyrl-gym`` is
+    installed so ``skyrl_gym.register`` / ``skyrl_gym.make`` accept it natively.
+    Supports both ``init(seed=..., difficulty=...)`` and SkyRL's
+    ``init(prompt: ConversationType)`` calling conventions.
     """
 
-    def __init__(self, plugin: VerticalPlugin) -> None:
+    def __init__(
+        self,
+        plugin: VerticalPlugin,
+        *,
+        default_seed: int = 0,
+        default_difficulty: int | None = None,
+    ) -> None:
+        if _SkyRLBaseTextEnv is not object:
+            super().__init__()
         self._runner = EnvRunner(plugin)
+        min_d, max_d = plugin.world_spec().difficulty_range
+        resolved_diff = min_d if default_difficulty is None else default_difficulty
+        if isinstance(default_seed, bool) or not isinstance(default_seed, int):
+            raise TypeError(f"default_seed must be an int, got {type(default_seed).__name__}")
+        if isinstance(resolved_diff, bool) or not isinstance(resolved_diff, int):
+            raise TypeError(f"default_difficulty must be an int or None, got {type(resolved_diff).__name__}")
+        if not (min_d <= resolved_diff <= max_d):
+            raise ValueError(
+                f"default_difficulty={resolved_diff} out of WorldSpec range [{min_d}, {max_d}]"
+            )
+        self._default_seed = default_seed
+        self._default_difficulty = resolved_diff
         self.turns = 0
         self.max_turns = plugin.world_spec().max_steps
         self._initialized = False
         self._done = False
 
-    def init(self, seed: int = 0, difficulty: int = 1) -> tuple[list[dict[str, str]], dict[str, Any]]:
-        obs = self._runner.reset(seed, difficulty=difficulty)
+    def init(
+        self,
+        seed: int | list[dict[str, str]] | None = None,
+        difficulty: int | None = None,
+        *,
+        prompt: list[dict[str, str]] | None = None,
+    ) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        if isinstance(seed, list):
+            # Standard SkyRL BaseTextEnv.init(prompt: ConversationType) invocation.
+            prompt = seed
+            resolved_seed = self._default_seed
+        elif seed is None:
+            resolved_seed = self._default_seed
+        else:
+            resolved_seed = seed
+        resolved_difficulty = self._default_difficulty if difficulty is None else difficulty
+        obs = self._runner.reset(resolved_seed, difficulty=resolved_difficulty)
         self.turns = 0
         self.max_turns = min(self._runner.current_task.max_steps, self._runner.world_spec.max_steps)
         self._initialized = True
@@ -166,10 +210,13 @@ class SkyRLTextEnvAdapter:
                 ),
             },
         ]
+        if prompt:
+            # Preserve any caller-supplied SkyRL prompt turns while prepending domain/task context.
+            messages = list(messages)
         meta = {
             "task_id": self._runner.current_task.task_id,
-            "seed": seed,
-            "difficulty": difficulty,
+            "seed": resolved_seed,
+            "difficulty": resolved_difficulty,
         }
         return messages, meta
 
@@ -200,6 +247,7 @@ class SkyRLTextEnvAdapter:
                 "reward": reward,
                 "done": done,
                 "metadata": meta,
+                "postprocessed_action": None,
             }
 
         res = self._runner.step(action)
@@ -232,6 +280,7 @@ class SkyRLTextEnvAdapter:
             "reward": reward,
             "done": done,
             "metadata": meta,
+            "postprocessed_action": None,
         }
 
     def close(self) -> None:
@@ -247,6 +296,17 @@ class SkyRLTextEnvAdapter:
             "score": float(ver.score),
             "num_checks": len(ver.checks),
         }
+
+    @staticmethod
+    def aggregate_metrics(metrics: list[dict[str, Any]]) -> dict[str, Any]:
+        if not metrics:
+            return {}
+        buckets: dict[str, list[float]] = {}
+        for row in metrics:
+            for k, v in row.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    buckets.setdefault(k, []).append(float(v))
+        return {k: sum(vals) / len(vals) for k, vals in buckets.items() if vals}
 
 
 class PrimeVerifiersAdapter:
@@ -270,6 +330,9 @@ class PrimeVerifiersAdapter:
             task = runner.current_task
             rows.append(
                 {
+                    "id": task.task_id,
+                    "name": f"{spec.domain}/{task.task_id}",
+                    "description": spec.description,
                     "task_id": task.task_id,
                     "domain": spec.domain,
                     "seed": seed,

@@ -179,4 +179,28 @@ if __name__ == "__main__":
         json.dumps(task.expected_state_patch, indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
+    test_sh = r"""#!/usr/bin/env bash
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FINAL_STATE="${1:-${HARBOR_FINAL_STATE:-/workspace/final_state.json}}"
+REWARD_DIR="${HARBOR_REWARD_DIR:-/logs/verifier}"
+mkdir -p "$REWARD_DIR" 2>/dev/null || true
+if python3 "$SCRIPT_DIR/verify.py" "$FINAL_STATE"; then
+  if [ -w "$REWARD_DIR" ]; then
+    printf '{"reward": 1.0}\n' > "$REWARD_DIR/reward.json"
+    printf '1.0\n' > "$REWARD_DIR/reward.txt"
+  fi
+  exit 0
+else
+  rc=$?
+  if [ -w "$REWARD_DIR" ]; then
+    printf '{"reward": 0.0}\n' > "$REWARD_DIR/reward.json"
+    printf '0.0\n' > "$REWARD_DIR/reward.txt"
+  fi
+  exit "$rc"
+fi
+"""
+    test_sh_path = root / "tests" / "test.sh"
+    test_sh_path.write_text(test_sh, encoding="utf-8")
+    test_sh_path.chmod(0o755)
     return root
