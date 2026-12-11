@@ -55,10 +55,10 @@ class JsonObjectSpace(spaces.Space[dict[str, Any]]):
         if not isinstance(x, dict):
             return False
         try:
-            json.dumps(x, allow_nan=False, default=str)
+            encoded = json.dumps(x, allow_nan=False, default=str).encode("utf-8")
         except (TypeError, ValueError):
             return False
-        return True
+        return len(encoded) <= self.max_bytes
 
     def __repr__(self) -> str:
         return "JsonObjectSpace()"
@@ -223,6 +223,7 @@ class GymnasiumEnvAdapter(gym.Env):
         default_difficulty: int = 1,
         obs_mode: Literal["dict", "text"] = "dict",
         render_mode: str | None = None,
+        max_obs_bytes: int = 65536,
     ) -> None:
         super().__init__()
         if obs_mode not in ("dict", "text"):
@@ -243,12 +244,14 @@ class GymnasiumEnvAdapter(gym.Env):
         self._obs_mode = obs_mode
         self.render_mode = render_mode
 
+        if isinstance(max_obs_bytes, bool) or not isinstance(max_obs_bytes, int) or max_obs_bytes < 64:
+            raise ValueError("max_obs_bytes must be an int >= 64")
         if obs_mode == "text":
             self.action_space: spaces.Space[Any] = spaces.Text(max_length=16384, charset=string.printable)
-            self.observation_space: spaces.Space[Any] = spaces.Text(max_length=65536, charset=string.printable)
+            self.observation_space: spaces.Space[Any] = spaces.Text(max_length=max_obs_bytes, charset=string.printable)
         else:
             self.action_space = ToolActionSpace(self._runner.world_spec.tools)
-            self.observation_space = JsonObjectSpace()
+            self.observation_space = JsonObjectSpace(max_bytes=max_obs_bytes)
 
     @property
     def runner(self) -> EnvRunner:

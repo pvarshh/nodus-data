@@ -482,10 +482,12 @@ class EnvRunner:
             raise RuntimeError("EnvRunner.reset() must be called before restore().")
         if snapshot.domain != self._world_spec.domain or snapshot.task_id != self._task.task_id:
             raise ValueError("Snapshot does not match active domain/task.")
-        if snapshot.seed != self._world.seed:
+        if isinstance(snapshot.seed, bool) or snapshot.seed != self._world.seed:
             raise ValueError(
                 f"Snapshot seed ({snapshot.seed}) does not match active seed ({self._world.seed})."
             )
+        if isinstance(snapshot.step_index, bool) or snapshot.step_index < 0:
+            raise ValueError(f"Snapshot step_index ({snapshot.step_index}) must be >= 0.")
         if snapshot.initial_state_hash and snapshot.initial_state_hash != self._initial_state_hash:
             raise ValueError("Snapshot initial_state_hash does not match active episode initial state.")
         if snapshot.terminated and snapshot.truncated:
@@ -548,6 +550,14 @@ class EnvRunner:
                     if rec.observation.done != (rec.terminated or rec.truncated):
                         raise ValueError(
                             f"Snapshot trace observation done flag mismatch at step {rec.step_index}."
+                        )
+                    if (
+                        isinstance(rec.reward, bool)
+                        or not isinstance(rec.reward, (int, float))
+                        or not math.isfinite(rec.reward)
+                    ):
+                        raise ValueError(
+                            f"Snapshot trace reward must be a finite float at step {rec.step_index}."
                         )
                     expected_prev = rec.state_hash_after
                 last = snapshot.trace[-1]

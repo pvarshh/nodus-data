@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import copy
 import ctypes
 import functools
 import json
 import math
 import os
+import pickle
+import select
+import signal
+import struct
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -17,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -341,14 +349,242 @@ def _interrupt_worker_thread(tid: int) -> None:
         pass
 
 
-def _run_step_on_worker_with_deadline(
+try:
+    import cloudpickle as _step_serializer
+except ImportError:  # pragma: no cover
+    _step_serializer = pickle  # type: ignore[assignment]
+
+
+_STEP_WORKER_SCRIPT = r"""
+import os, pickle, struct, sys
+
+# Isolate binary IPC stdout from any print() calls inside user plugins.
+_ipc_out_fd = os.dup(1)
+os.dup2(2, 1)
+_ipc_in_fd = 0
+
+try:
+    import cloudpickle as _ser
+except ImportError:
+    _ser = pickle
+
+# Warm core imports once before signalling readiness so step timeouts are exact.
+import env_factory.core.runner  # noqa: F401
+
+
+def _read_exact(fd: int, count: int) -> bytes | None:
+    chunks = []
+    got = 0
+    while got < count:
+        chunk = os.read(fd, count - got)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise BrokenPipeError("IPC pipe closed")
+        written += n
+
+
+_write_all(_ipc_out_fd, b"RDY!")
+while True:
+    hdr = _read_exact(_ipc_in_fd, 4)
+    if hdr is None:
+        break
+    (length,) = struct.unpack(">I", hdr)
+    payload = _read_exact(_ipc_in_fd, length)
+    if payload is None:
+        break
+    try:
+        runner, action = _ser.loads(payload)
+        res = runner.step(action)
+        out = _ser.dumps(("ok", runner, res))
+    except BaseException as exc:
+        try:
+            out = _ser.dumps(("err", exc))
+        except Exception:
+            out = _ser.dumps(("err", RuntimeError(f"{type(exc).__name__}: {exc}")))
+    _write_all(_ipc_out_fd, struct.pack(">I", len(out)) + out)
+"""
+
+
+def _read_exact_fd_with_deadline(fd: int, count: int, deadline: float, timeout_s: float) -> bytes:
+    chunks: list[bytes] = []
+    got = 0
+    while got < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _StepTimeoutError(timeout_s)
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise _StepTimeoutError(timeout_s)
+        try:
+            chunk = os.read(fd, count - got)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            raise EOFError("Step worker process terminated unexpectedly.")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _write_all_fd_with_deadline(fd: int, data: bytes, deadline: float, timeout_s: float) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _StepTimeoutError(timeout_s)
+        _, ready, _ = select.select([], [fd], [], remaining)
+        if not ready:
+            raise _StepTimeoutError(timeout_s)
+        try:
+            n = os.write(fd, view[written:])
+        except BlockingIOError:
+            continue
+        if n <= 0:
+            raise BrokenPipeError("Step worker stdin closed.")
+        written += n
+
+
+class _SubprocessStepWorker:
+    """Single OS-isolated worker subprocess that can be SIGKILLed cleanly on timeout_s."""
+
+    def __init__(self) -> None:
+        env = dict(os.environ)
+        py_paths = [p for p in sys.path if p]
+        existing = env.get("PYTHONPATH", "")
+        if existing:
+            py_paths.append(existing)
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(py_paths))
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _STEP_WORKER_SCRIPT],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            close_fds=True,
+            start_new_session=(os.name == "posix"),
+            env=env,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+        self._closed = False
+        boot_deadline = time.monotonic() + 15.0
+        try:
+            rdy = _read_exact_fd_with_deadline(self.proc.stdout.fileno(), 4, boot_deadline, 15.0)
+            if rdy != b"RDY!":
+                raise RuntimeError("Step worker failed readiness handshake.")
+        except BaseException:
+            self.kill_and_close()
+            raise
+
+    def is_alive(self) -> bool:
+        return (not self._closed) and (self.proc.poll() is None)
+
+    def execute(self, payload: bytes, *, timeout_s: float) -> tuple[EnvRunner, StepResult]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        deadline = time.monotonic() + timeout_s
+        in_fd = self.proc.stdin.fileno()
+        out_fd = self.proc.stdout.fileno()
+        _write_all_fd_with_deadline(in_fd, struct.pack(">I", len(payload)) + payload, deadline, timeout_s)
+        hdr = _read_exact_fd_with_deadline(out_fd, 4, deadline, timeout_s)
+        (resp_len,) = struct.unpack(">I", hdr)
+        raw_resp = _read_exact_fd_with_deadline(out_fd, resp_len, deadline, timeout_s)
+        decoded = _step_serializer.loads(raw_resp)
+        if decoded[0] == "err":
+            raise decoded[1]
+        return decoded[1], decoded[2]
+
+    def kill_and_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc.poll() is None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        self.proc.kill()
+                else:
+                    self.proc.kill()
+            try:
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5.0)
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+
+class _SubprocessStepWorkerPool:
+    """Bounded pool of reusable OS-isolated step workers with automatic shutdown reaping."""
+
+    def __init__(self, max_idle: int = 4) -> None:
+        self._max_idle = max_idle
+        self._lock = threading.Lock()
+        self._idle: list[_SubprocessStepWorker] = []
+
+    def acquire(self) -> _SubprocessStepWorker:
+        with self._lock:
+            while self._idle:
+                w = self._idle.pop()
+                if w.is_alive():
+                    return w
+                w.kill_and_close()
+        return _SubprocessStepWorker()
+
+    def release(self, worker: _SubprocessStepWorker) -> None:
+        if not worker.is_alive():
+            worker.kill_and_close()
+            return
+        with self._lock:
+            if len(self._idle) < self._max_idle:
+                self._idle.append(worker)
+                return
+        worker.kill_and_close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            workers = list(self._idle)
+            self._idle.clear()
+        for w in workers:
+            w.kill_and_close()
+
+
+_STEP_WORKER_POOL = _SubprocessStepWorkerPool(max_idle=4)
+atexit.register(_STEP_WORKER_POOL.close_all)
+
+
+def _run_step_on_thread_with_deadline(
     worker_runner: EnvRunner,
     env_action: Action,
     *,
     deadline: float,
     timeout_s: float,
-) -> StepResult:
-    """Execute worker_runner.step(env_action) in a daemon thread with strict deadline enforcement."""
+) -> tuple[EnvRunner, StepResult]:
+    """Fallback thread worker when a custom plugin instance is not serializable."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _StepTimeoutError(timeout_s)
@@ -390,7 +626,52 @@ def _run_step_on_worker_with_deadline(
         raise error_box[0]
     if not result_box:
         raise _StepTimeoutError(timeout_s)
-    return result_box[0]
+    return worker_runner, result_box[0]
+
+
+def _run_step_on_worker_with_deadline(
+    worker_runner: EnvRunner,
+    env_action: Action,
+    *,
+    deadline: float,
+    timeout_s: float,
+) -> tuple[EnvRunner, StepResult]:
+    """Execute worker_runner.step(env_action) with strict OS-level timeout isolation.
+
+    Uses an isolated subprocess worker (reaped via SIGKILL + wait() on timeout) whenever the
+    runner and action are serializable, preventing thread/FD/zombie/memory leaks even for
+    C-blocking calls like time.sleep(). Falls back to an interruptible daemon thread only for
+    genuinely unserializable in-process backends.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _StepTimeoutError(timeout_s)
+
+    try:
+        payload = _step_serializer.dumps((worker_runner, env_action))
+    except Exception:
+        return _run_step_on_thread_with_deadline(
+            worker_runner,
+            env_action,
+            deadline=deadline,
+            timeout_s=timeout_s,
+        )
+
+    worker = _STEP_WORKER_POOL.acquire()
+    try:
+        updated_runner, res = worker.execute(payload, timeout_s=remaining)
+    except _StepTimeoutError:
+        worker.kill_and_close()
+        raise
+    except (EOFError, BrokenPipeError, OSError):
+        worker.kill_and_close()
+        raise _StepTimeoutError(timeout_s)
+    except BaseException:
+        # Plugin raised a normal Python exception inside the worker; worker itself is still healthy.
+        _STEP_WORKER_POOL.release(worker)
+        raise
+    _STEP_WORKER_POOL.release(worker)
+    return updated_runner, res
 
 
 @dataclass
@@ -637,8 +918,41 @@ def create_openenv_app(
                     content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
                 )
             chunks.append(chunk)
-        request._body = b"".join(chunks)
+        body_bytes = b"".join(chunks)
+        request._body = body_bytes
+
+        # Enforce strict RFC 8259 JSON (no NaN/Infinity, bounded nesting) on JSON HTTP bodies
+        # outside /mcp (which emits JSON-RPC -32700 parse errors itself).
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if body_bytes and path != "/mcp" and (content_type == "application/json" or content_type.endswith("+json")):
+            try:
+                json.loads(body_bytes.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": f"Invalid JSON payload: {exc}"},
+                )
+
         return await call_next(request)
+
+    def _sanitize_for_json(val: Any) -> Any:
+        if val is None or isinstance(val, (bool, int, str)):
+            return val
+        if isinstance(val, float):
+            return val if math.isfinite(val) else str(val)
+        if isinstance(val, (bytes, bytearray)):
+            return val.decode("utf-8", errors="replace")
+        if isinstance(val, dict):
+            return {str(k): _sanitize_for_json(v) for k, v in val.items()}
+        if isinstance(val, (list, tuple, set, frozenset)):
+            return [_sanitize_for_json(v) for v in val]
+        if isinstance(val, BaseException):
+            return str(val)
+        return str(val)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": _sanitize_for_json(exc.errors())})
 
     def _resolve_session_id(
         header_sid: str | None,
@@ -788,23 +1102,22 @@ def create_openenv_app(
         finally:
             slot.lock.release()
 
-        res = _run_step_on_worker_with_deadline(
+        updated_runner, res = _run_step_on_worker_with_deadline(
             worker_runner,
             env_action,
             deadline=deadline,
             timeout_s=validated_timeout,
         )
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not slot.lock.acquire(timeout=remaining):
+        if not slot.lock.acquire(timeout=max(0.05, validated_timeout)):
             raise _StepTimeoutError(validated_timeout)
         try:
             if slot.generation != expected_gen:
                 raise _SessionConflictError(
                     "Session state changed concurrently while timed step was executing."
                 )
-            slot.runner = worker_runner
-            slot.bridge = MCPToolBridge(worker_runner)
+            slot.runner = updated_runner
+            slot.bridge = MCPToolBridge(updated_runner)
             slot.generation += 1
             return res, ep_id
         finally:
@@ -914,7 +1227,7 @@ def create_openenv_app(
 
     def _serialize_mcp_call_result(call_res: Any) -> dict[str, Any]:
         res_dump = call_res.model_dump(mode="json", by_alias=True, exclude_none=True)
-        res_dump["data"] = res_dump.get("structuredContent")
+        res_dump["data"] = res_dump.get("structuredContent", res_dump.get("structured_content"))
         return res_dump
 
     def _handle_jsonrpc_mcp(
@@ -1317,7 +1630,7 @@ def create_openenv_app(
                     content=_jsonrpc_error(-32600, "Invalid Request: body must be a JSON object")
                 )
             rpc_req = _JsonRpcRequest.model_validate(request_dict)
-        except (json.JSONDecodeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             return JSONResponse(content=_jsonrpc_error(-32700, "Parse error"))
         except ValidationError as exc:
             return JSONResponse(content=_jsonrpc_error(-32600, f"Invalid request: {exc}"))
@@ -1365,7 +1678,7 @@ def create_openenv_app(
                     if not isinstance(request_dict, dict):
                         raise ValueError("JSON-RPC payload must be an object.")
                     rpc_req = _JsonRpcRequest.model_validate(request_dict)
-                except (json.JSONDecodeError, ValueError) as exc:
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                     err = _jsonrpc_error(-32700, f"Parse error: {exc}")
                     await websocket.send_text(json.dumps(err, allow_nan=False))
                     continue
@@ -1441,7 +1754,7 @@ def create_openenv_app(
 
                 try:
                     message_dict = json.loads(raw_message, parse_constant=_reject_nonfinite_json)
-                except (json.JSONDecodeError, ValueError) as exc:
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                     err = _ws_error_frame(f"Invalid JSON: {exc}", "INVALID_JSON")
                     await websocket.send_text(json.dumps(err, allow_nan=False))
                     continue
@@ -1665,7 +1978,12 @@ def create_openenv_app(
             except (RuntimeError, ValueError, ValidationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             slot.generation += 1
-            return res.model_dump(mode="json")
+            dumped = res.model_dump(mode="json")
+            if "is_error" not in dumped and "isError" in dumped:
+                dumped["is_error"] = dumped["isError"]
+            if "structured_content" not in dumped and "structuredContent" in dumped:
+                dumped["structured_content"] = dumped["structuredContent"]
+            return dumped
 
     if resolved_web_ui:
         app = _mount_gradio_web_interface(
@@ -1874,22 +2192,21 @@ def _load_openenv_core_classes() -> tuple[type[Any], type[Any], type[Any], type[
             finally:
                 self._lock.release()
 
-            res = _run_step_on_worker_with_deadline(
+            updated_runner, res = _run_step_on_worker_with_deadline(
                 worker_runner,
                 env_action,
                 deadline=deadline,
                 timeout_s=validated_timeout,
             )
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            if not self._lock.acquire(timeout=max(0.05, validated_timeout)):
                 raise _StepTimeoutError(validated_timeout)
             try:
                 if self._generation != expected_gen:
                     raise _SessionConflictError(
                         "Environment state changed concurrently while timed step was executing."
                     )
-                self._runner = worker_runner
+                self._runner = updated_runner
                 self._generation += 1
                 return res, ep_id
             finally:

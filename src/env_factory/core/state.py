@@ -280,16 +280,35 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
 
 
 def get_by_dotted_path(data: dict[str, Any], path: str) -> tuple[bool, Any]:
-    """Resolve a dotted key path (e.g. 'accounts.acct_1.balance') inside nested dicts."""
+    """Resolve a dotted key path (e.g. 'accounts.acct_1.balance') inside nested dicts.
+
+    Supports dictionary keys that themselves contain '.' (such as filenames like
+    '/reports/summary.txt' or hostnames) via deterministic backtracking from
+    longest exact key match to shortest segment.
+    """
     if not path or not isinstance(data, dict):
         return False, None
-    cur: Any = data
-    for part in path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        else:
+    if path in data:
+        return True, data[path]
+
+    parts = path.split(".")
+    n = len(parts)
+
+    def _resolve(cur: Any, idx: int) -> tuple[bool, Any]:
+        if idx == n:
+            return True, cur
+        if not isinstance(cur, dict):
             return False, None
-    return True, cur
+        # Try exact remaining suffix first, then progressively shorter joined segments.
+        for end in range(n, idx, -1):
+            key = ".".join(parts[idx:end])
+            if key in cur:
+                ok, val = _resolve(cur[key], end)
+                if ok:
+                    return True, val
+        return False, None
+
+    return _resolve(data, 0)
 
 
 class StateStore:
