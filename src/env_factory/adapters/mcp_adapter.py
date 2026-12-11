@@ -12,6 +12,63 @@ from env_factory.core.runner import EnvRunner
 from env_factory.core.types import Action
 
 
+_TOOL_USES_SNAKE_FIELDS = "input_schema" in getattr(mcp_types.Tool, "model_fields", {})
+_RESULT_USES_SNAKE_FIELDS = "is_error" in getattr(mcp_types.CallToolResult, "model_fields", {})
+
+
+def _make_mcp_tool(
+    *,
+    name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    output_schema: dict[str, Any] | None = None,
+) -> mcp_types.Tool:
+    if _TOOL_USES_SNAKE_FIELDS:
+        return mcp_types.Tool(
+            name=name,
+            description=description,
+            input_schema=input_schema,
+            output_schema=output_schema,
+        )
+    return mcp_types.Tool(
+        name=name,
+        description=description,
+        inputSchema=input_schema,
+        outputSchema=output_schema,
+    )
+
+
+class _CompatCallToolResult(mcp_types.CallToolResult):
+    """MCP 1.x CallToolResult subclass exposing MCP 2.x snake_case attribute aliases."""
+
+    @property
+    def is_error(self) -> bool:
+        return bool(self.isError)
+
+    @property
+    def structured_content(self) -> dict[str, Any] | None:
+        return self.structuredContent
+
+
+def _make_mcp_call_result(
+    *,
+    content: list[Any],
+    structured_content: dict[str, Any],
+    is_error: bool,
+) -> mcp_types.CallToolResult:
+    if _RESULT_USES_SNAKE_FIELDS:
+        return mcp_types.CallToolResult(
+            content=content,
+            structured_content=structured_content,
+            is_error=is_error,
+        )
+    return _CompatCallToolResult(
+        content=content,
+        structuredContent=structured_content,
+        isError=is_error,
+    )
+
+
 class MCPToolBridge:
     """Exposes any EnvRunner's WorldSpec tools through standard MCP types (ListToolsResult / CallToolResult)."""
 
@@ -29,19 +86,19 @@ class MCPToolBridge:
         for spec in self._runner.world_spec.tools:
             existing_names.add(spec.name)
             tools.append(
-                mcp_types.Tool(
+                _make_mcp_tool(
                     name=spec.name,
                     description=spec.description,
-                    inputSchema=copy.deepcopy(spec.input_schema),
-                    outputSchema=copy.deepcopy(spec.output_schema),
+                    input_schema=copy.deepcopy(spec.input_schema),
+                    output_schema=copy.deepcopy(spec.output_schema),
                 )
             )
         if self._include_submit and "submit" not in existing_names:
             tools.append(
-                mcp_types.Tool(
+                _make_mcp_tool(
                     name="submit",
                     description="Mark the current task as complete and trigger deterministic verification.",
-                    inputSchema={"type": "object", "properties": {}, "required": []},
+                    input_schema={"type": "object", "properties": {}, "required": []},
                 )
             )
         return mcp_types.ListToolsResult(tools=tools)
@@ -69,7 +126,7 @@ class MCPToolBridge:
             if step_result.verification
             else None,
         }
-        return mcp_types.CallToolResult(
+        return _make_mcp_call_result(
             content=[
                 mcp_types.TextContent(
                     type="text",

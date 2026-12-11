@@ -212,7 +212,12 @@ class SkyRLTextEnvAdapter(_SkyRLBaseTextEnv):  # type: ignore[misc]
         ]
         if prompt:
             # Preserve any caller-supplied SkyRL prompt turns while prepending domain/task context.
-            messages = list(messages)
+            extra_turns = [
+                dict(m)
+                for m in prompt
+                if isinstance(m, dict) and "role" in m and "content" in m
+            ]
+            messages = list(messages) + extra_turns
         meta = {
             "task_id": self._runner.current_task.task_id,
             "seed": resolved_seed,

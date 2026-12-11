@@ -520,6 +520,191 @@ def _collect_local_consts(body: list[ast.stmt]) -> dict[str, Any]:
     return local_consts
 
 
+_MUTATING_CONTAINER_METHODS: frozenset[str] = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "popitem",
+        "remove",
+        "clear",
+        "sort",
+        "reverse",
+        "update",
+        "setdefault",
+        "add",
+        "discard",
+        "difference_update",
+        "intersection_update",
+        "symmetric_difference_update",
+    }
+)
+
+
+def _collect_module_mutable_vars(body: list[ast.stmt]) -> set[str]:
+    """Identify module-level variables bound to mutable containers (list, dict, set, bytearray, deque, etc.)."""
+    mut_calls = {"list", "dict", "set", "bytearray", "defaultdict", "Counter", "deque", "OrderedDict"}
+    found: set[str] = set()
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            val = stmt.value
+            is_mut = isinstance(val, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)) or (
+                isinstance(val, ast.Call)
+                and (_dotted_expr(val.func) or "").split(".")[-1] in mut_calls
+            )
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    if is_mut:
+                        found.add(t.id)
+                    else:
+                        found.discard(t.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            val = stmt.value
+            is_mut = isinstance(val, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)) or (
+                isinstance(val, ast.Call)
+                and (_dotted_expr(val.func) or "").split(".")[-1] in mut_calls
+            )
+            if is_mut:
+                found.add(stmt.target.id)
+            else:
+                found.discard(stmt.target.id)
+    return found
+
+
+def _collect_local_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect parameter names and direct local assignment targets inside a function."""
+    all_args = (
+        list(fn.args.posonlyargs)
+        + list(fn.args.args)
+        + list(fn.args.kwonlyargs)
+        + ([fn.args.vararg] if fn.args.vararg else [])
+        + ([fn.args.kwarg] if fn.args.kwarg else [])
+    )
+    bound = {a.arg for a in all_args}
+
+    def _collect_target(t: ast.AST) -> None:
+        if isinstance(t, ast.Name):
+            bound.add(t.id)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            for elt in t.elts:
+                _collect_target(elt)
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(stmt.name)
+                continue
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    _collect_target(t)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                bound.add(stmt.target.id)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _collect_target(stmt.target)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        _collect_target(item.optional_vars)
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for h in stmt.handlers:
+                    if h.name:
+                        bound.add(h.name)
+                    _visit(h.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(fn.body)
+    return bound
+
+
+def _audit_module_mutable_mutations(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_mut_vars: set[str],
+    add_fn: Any,
+) -> None:
+    """Flag in-place mutations of module-level mutable containers inside verifier functions."""
+    if not module_mut_vars:
+        return
+    local_names = _collect_local_bound_names(fn)
+    watched = module_mut_vars - local_names
+    if not watched:
+        return
+
+    def _root_name(expr: ast.AST) -> str | None:
+        cur = expr
+        while isinstance(cur, ast.Subscript):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Subscript):
+                        rn = _root_name(t)
+                        if rn in watched:
+                            add_fn(
+                                "NO_MUTABLE_STATE",
+                                "error",
+                                stmt.lineno,
+                                f"Function '{fn.name}' mutates module-level container '{rn}' via subscript assignment.",
+                            )
+            elif isinstance(stmt, ast.AugAssign):
+                rn = _root_name(stmt.target)
+                if rn in watched:
+                    add_fn(
+                        "NO_MUTABLE_STATE",
+                        "error",
+                        stmt.lineno,
+                        f"Function '{fn.name}' mutates module-level container '{rn}' in place.",
+                    )
+            elif isinstance(stmt, ast.Delete):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Subscript):
+                        rn = _root_name(t)
+                        if rn in watched:
+                            add_fn(
+                                "NO_MUTABLE_STATE",
+                                "error",
+                                stmt.lineno,
+                                f"Function '{fn.name}' deletes from module-level container '{rn}'.",
+                            )
+            for child in ast.walk(stmt):
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr in _MUTATING_CONTAINER_METHODS
+                ):
+                    rn = _root_name(child.func.value)
+                    if rn in watched:
+                        add_fn(
+                            "NO_MUTABLE_STATE",
+                            "error",
+                            child.lineno,
+                            f"Function '{fn.name}' mutates module-level container '{rn}' via .{child.func.attr}().",
+                        )
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for h in stmt.handlers:
+                    _visit(h.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(fn.body)
+
+
 def _is_mutable_default_expr(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -798,6 +983,8 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
     for k in list(symbol_aliases.keys()):
         symbol_aliases[k] = _resolve_dotted(symbol_aliases[k])
 
+    module_mutable_vars = _collect_module_mutable_vars(tree.body)
+
     # Audit module-level try/except blocks with module-level constants.
     _audit_direct_try_swallowing(tree.body, _collect_local_consts(tree.body), findings)
 
@@ -1013,6 +1200,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         f"Function '{node.name}' uses a mutable default argument, breaking purity/idempotency.",
                     )
             _audit_function_hardcoded_success(node, findings)
+            _audit_module_mutable_mutations(node, module_mutable_vars, _add)
 
         elif isinstance(node, ast.Lambda):
             for default in list(node.args.defaults) + list(node.args.kw_defaults):

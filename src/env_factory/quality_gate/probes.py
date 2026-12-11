@@ -148,49 +148,95 @@ class CalibratedBaselinePolicy(PolicyAgent):
         return runner.trace()
 
 
+def _dummy_value_for_schema(schema: Any, rng: random.Random, *, depth: int = 0) -> Any:
+    if isinstance(schema, bool):
+        return f"rand_{rng.randint(100, 999)}" if schema else None
+    if not isinstance(schema, dict) or depth > 6:
+        return f"rand_{rng.randint(100, 999)}"
+    if "const" in schema:
+        return schema["const"]
+    if "enum" in schema and schema["enum"]:
+        return rng.choice(schema["enum"])
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list) and branches:
+            non_null = [
+                b for b in branches
+                if not (isinstance(b, dict) and b.get("type") == "null")
+            ]
+            chosen = rng.choice(non_null or branches)
+            return _dummy_value_for_schema(chosen, rng, depth=depth + 1)
+
+    raw_type = schema.get("type", "string")
+    if isinstance(raw_type, list):
+        candidates = [x for x in raw_type if x != "null"]
+        t = candidates[0] if candidates else "null"
+    else:
+        t = raw_type
+
+    if t == "null":
+        return None
+    if t == "integer":
+        lo = math.ceil(float(schema["minimum"])) if "minimum" in schema else 1
+        if "exclusiveMinimum" in schema and not isinstance(schema["exclusiveMinimum"], bool):
+            lo = max(lo, math.floor(float(schema["exclusiveMinimum"])) + 1)
+        hi = math.floor(float(schema["maximum"])) if "maximum" in schema else max(lo + 50, 50)
+        if "exclusiveMaximum" in schema and not isinstance(schema["exclusiveMaximum"], bool):
+            hi = min(hi, math.ceil(float(schema["exclusiveMaximum"])) - 1)
+        if hi < lo:
+            hi = lo
+        return rng.randint(lo, hi)
+    if t == "number":
+        lo_f = float(schema.get("minimum", 1.0))
+        if "exclusiveMinimum" in schema and not isinstance(schema["exclusiveMinimum"], bool):
+            ex_lo = float(schema["exclusiveMinimum"])
+            lo_f = max(lo_f, ex_lo + 1e-4)
+        hi_f = float(schema.get("maximum", max(lo_f + 50.0, 50.0)))
+        if "exclusiveMaximum" in schema and not isinstance(schema["exclusiveMaximum"], bool):
+            ex_hi = float(schema["exclusiveMaximum"])
+            hi_f = min(hi_f, ex_hi - 1e-4)
+        if hi_f < lo_f:
+            hi_f = lo_f
+        return round(rng.uniform(lo_f, hi_f), 4)
+    if t == "boolean":
+        return rng.choice([True, False])
+    if t == "array":
+        min_items = max(0, min(int(schema.get("minItems", 0)), 4))
+        item_schema = schema.get("items", {"type": "string"})
+        return [_dummy_value_for_schema(item_schema, rng, depth=depth + 1) for _ in range(min_items)]
+    if t == "object":
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            return {}
+        req = set(schema.get("required", []))
+        out: dict[str, Any] = {}
+        for k, sub in props.items():
+            if sub is False:
+                continue
+            if k not in req and rng.random() < 0.5:
+                continue
+            out[k] = _dummy_value_for_schema(sub, rng, depth=depth + 1)
+        return out
+    val = f"rand_{rng.randint(100, 999)}"
+    min_len = max(0, int(schema.get("minLength", 0)))
+    max_len = schema.get("maxLength")
+    if len(val) < min_len:
+        val = val + ("x" * (min_len - len(val)))
+    if max_len is not None and int(max_len) >= 0 and len(val) > int(max_len):
+        val = val[: int(max_len)]
+    return val
+
+
 def _dummy_args_for_schema(tool: ToolSpec, rng: random.Random) -> dict[str, Any]:
     props = tool.input_schema.get("properties", {})
+    if not isinstance(props, dict):
+        return {}
     required = set(tool.input_schema.get("required", []))
     args: dict[str, Any] = {}
     for name, schema in props.items():
+        if schema is False:
+            continue
         if name not in required and rng.random() < 0.5:
             continue
-        t = schema.get("type", "string")
-        if "enum" in schema and schema["enum"]:
-            args[name] = rng.choice(schema["enum"])
-        elif t == "integer":
-            lo = int(schema.get("minimum", 1))
-            if "exclusiveMinimum" in schema:
-                lo = max(lo, int(schema["exclusiveMinimum"]) + 1)
-            hi = int(schema.get("maximum", max(lo + 50, 50)))
-            if "exclusiveMaximum" in schema:
-                hi = min(hi, int(schema["exclusiveMaximum"]) - 1)
-            if hi < lo:
-                hi = lo
-            args[name] = rng.randint(lo, hi)
-        elif t == "number":
-            lo_f = float(schema.get("minimum", 1.0))
-            if "exclusiveMinimum" in schema:
-                lo_f = max(lo_f, float(schema["exclusiveMinimum"]) + 0.01)
-            hi_f = float(schema.get("maximum", max(lo_f + 50.0, 50.0)))
-            if "exclusiveMaximum" in schema:
-                hi_f = min(hi_f, float(schema["exclusiveMaximum"]) - 0.01)
-            if hi_f < lo_f:
-                hi_f = lo_f
-            args[name] = round(rng.uniform(lo_f, hi_f), 2)
-        elif t == "boolean":
-            args[name] = rng.choice([True, False])
-        elif t == "array":
-            args[name] = []
-        elif t == "object":
-            args[name] = {}
-        else:
-            val = f"rand_{rng.randint(100, 999)}"
-            min_len = int(schema.get("minLength", 0))
-            max_len = schema.get("maxLength")
-            if len(val) < min_len:
-                val = val + ("x" * (min_len - len(val)))
-            if max_len is not None and len(val) > int(max_len):
-                val = val[: int(max_len)]
-            args[name] = val
+        args[name] = _dummy_value_for_schema(schema, rng, depth=0)
     return args
