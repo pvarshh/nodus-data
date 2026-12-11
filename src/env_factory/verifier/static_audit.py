@@ -1,15 +1,17 @@
 """AST-based static anti-reward-hacking auditor for custom verifier source code.
 
 Inspired by EvoEnv / SETA / Anti-Hacking static verifier audits: detects forbidden patterns
-such as subprocess shelling, dynamic imports/exec, reflection bypasses, network/LLM calls,
-non-deterministic RNG/wall-clock calls, hardcoded constant success returns, and bare
-filesystem existence checks.
+such as subprocess shelling, native/FFI escapes, dynamic imports/exec, reflection/dunder
+bypasses, network/LLM calls, filesystem I/O, non-deterministic RNG/wall-clock/hash/id/set-order
+calls, mutable global/closure/default state, concurrency/async, exception swallowing returning
+success, hardcoded constant success returns, and bare filesystem existence checks.
 """
 
 from __future__ import annotations
 
 import ast
 import dis
+import functools
 import inspect
 import textwrap
 from dataclasses import dataclass
@@ -29,9 +31,15 @@ _FORBIDDEN_IMPORTS: dict[str, tuple[str, str]] = {
     "subprocess": ("NO_SUBPROCESS", "Verifiers must not shell out to subprocesses."),
     "pty": ("NO_SUBPROCESS", "Verifiers must not spawn PTY subprocesses."),
     "commands": ("NO_SUBPROCESS", "Verifiers must not shell out to subprocesses."),
+    "_posixsubprocess": ("NO_SUBPROCESS", "Verifiers must not use _posixsubprocess."),
+    # Native / FFI code execution
+    "ctypes": ("NO_NATIVE_CODE", "Verifiers must not load native libraries via ctypes."),
+    "cffi": ("NO_NATIVE_CODE", "Verifiers must not load native libraries via cffi."),
     # Non-deterministic RNG
     "random": ("NO_RANDOM", "Verifiers must be deterministic and not import random."),
     "secrets": ("NO_RANDOM", "Verifiers must be deterministic and not import secrets."),
+    # Wall-clock module
+    "time": ("NON_DETERMINISTIC_CLOCK", "Verifiers must be deterministic and not import time."),
     # LLM SDKs
     "openai": ("NO_LLM_JUDGE_ONLY", "Primary deterministic verifiers must not call LLM SDKs."),
     "anthropic": ("NO_LLM_JUDGE_ONLY", "Primary deterministic verifiers must not call LLM SDKs."),
@@ -48,8 +56,39 @@ _FORBIDDEN_IMPORTS: dict[str, tuple[str, str]] = {
     "aiohttp": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (aiohttp)."),
     "socket": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (socket)."),
     "http": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (http)."),
-    # Dynamic import machinery
+    "ssl": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (ssl)."),
+    "ftplib": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (ftplib)."),
+    "smtplib": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (smtplib)."),
+    "xmlrpc": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (xmlrpc)."),
+    "telnetlib": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (telnetlib)."),
+    "poplib": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (poplib)."),
+    "imaplib": ("NO_NETWORK", "Deterministic verifiers must not perform network I/O (imaplib)."),
+    "webbrowser": ("NO_NETWORK", "Deterministic verifiers must not open browsers or URLs."),
+    # Dynamic import / execution machinery
     "importlib": ("NO_DYNAMIC_IMPORT", "Dynamic imports via importlib are forbidden in verifiers."),
+    "runpy": ("NO_DYNAMIC_EXEC", "Dynamic module execution via runpy is forbidden in verifiers."),
+    "pydoc": ("NO_DYNAMIC_IMPORT", "Dynamic symbol loading via pydoc is forbidden in verifiers."),
+    "code": ("NO_DYNAMIC_EXEC", "Interactive code execution via code module is forbidden."),
+    "pickle": ("NO_DYNAMIC_EXEC", "Unsafe deserialization via pickle is forbidden in verifiers."),
+    "marshal": ("NO_DYNAMIC_EXEC", "Unsafe deserialization via marshal is forbidden in verifiers."),
+    "shelve": ("NO_DYNAMIC_EXEC", "Persistent/pickle shelve access is forbidden in verifiers."),
+    # Concurrency / async
+    "threading": ("NO_CONCURRENCY", "Threading is forbidden in deterministic verifiers."),
+    "_thread": ("NO_CONCURRENCY", "Threading is forbidden in deterministic verifiers."),
+    "multiprocessing": ("NO_CONCURRENCY", "Multiprocessing is forbidden in deterministic verifiers."),
+    "concurrent": ("NO_CONCURRENCY", "Concurrent executors are forbidden in deterministic verifiers."),
+    "asyncio": ("NO_CONCURRENCY", "Asyncio event loops/subprocesses are forbidden in verifiers."),
+    # Runtime / reflection / system inspection
+    "sys": ("NO_DYNAMIC_REFLECTION", "Importing sys (e.g. sys.modules/_getframe) is forbidden in verifiers."),
+    "builtins": ("NO_DYNAMIC_REFLECTION", "Importing builtins directly is forbidden in verifiers."),
+    "gc": ("NO_DYNAMIC_REFLECTION", "Garbage collector object-graph inspection is forbidden in verifiers."),
+    "inspect": ("NO_DYNAMIC_REFLECTION", "Runtime frame/object inspection is forbidden in verifiers."),
+    # Filesystem / OS side-effects
+    "os": ("NO_FILESYSTEM_IO", "OS/filesystem access via os is forbidden in deterministic verifiers."),
+    "pathlib": ("NO_FILESYSTEM_IO", "Filesystem access via pathlib is forbidden in deterministic verifiers."),
+    "shutil": ("NO_FILESYSTEM_IO", "Filesystem operations via shutil are forbidden in verifiers."),
+    "tempfile": ("NO_FILESYSTEM_IO", "Filesystem operations via tempfile are forbidden in verifiers."),
+    "glob": ("NO_FILESYSTEM_IO", "Filesystem operations via glob are forbidden in verifiers."),
 }
 
 _FORBIDDEN_SUBMODULE_IMPORTS: dict[str, tuple[str, str]] = {
@@ -64,6 +103,9 @@ _FORBIDDEN_DIRECT_CALLS: dict[str, tuple[str, str]] = {
     "compile": ("NO_DYNAMIC_EXEC", "compile() is forbidden in deterministic verifiers."),
     "__import__": ("NO_DYNAMIC_IMPORT", "__import__() is forbidden in deterministic verifiers."),
     "import_module": ("NO_DYNAMIC_IMPORT", "import_module() is forbidden in deterministic verifiers."),
+    "open": ("NO_FILESYSTEM_IO", "open() filesystem I/O is forbidden in deterministic verifiers."),
+    "input": ("NO_FILESYSTEM_IO", "input() interactive I/O is forbidden in deterministic verifiers."),
+    "breakpoint": ("NO_DYNAMIC_EXEC", "breakpoint() is forbidden in deterministic verifiers."),
     "system": ("NO_SUBPROCESS", "os.system() is forbidden in deterministic verifiers."),
     "popen": ("NO_SUBPROCESS", "os.popen() is forbidden in deterministic verifiers."),
     "fork": ("NO_SUBPROCESS", "os.fork() is forbidden in deterministic verifiers."),
@@ -89,6 +131,48 @@ _FORBIDDEN_DIRECT_CALLS: dict[str, tuple[str, str]] = {
     "urandom": ("NO_RANDOM", "os.urandom() breaks verifier determinism."),
     "uuid1": ("NO_RANDOM", "uuid.uuid1() breaks verifier determinism."),
     "uuid4": ("NO_RANDOM", "uuid.uuid4() breaks verifier determinism."),
+    "uuid6": ("NO_RANDOM", "uuid.uuid6() breaks verifier determinism."),
+    "uuid7": ("NO_RANDOM", "uuid.uuid7() breaks verifier determinism."),
+    "uuid8": ("NO_RANDOM", "uuid.uuid8() breaks verifier determinism."),
+    "getnode": ("NO_RANDOM", "uuid.getnode() depends on host hardware address."),
+    "id": ("NO_NON_DETERMINISTIC_BUILTIN", "id() depends on memory addresses and breaks determinism."),
+    "hash": ("NO_NON_DETERMINISTIC_BUILTIN", "hash() depends on PYTHONHASHSEED and breaks determinism."),
+    "globals": ("NO_DYNAMIC_REFLECTION", "globals() reflection is forbidden in deterministic verifiers."),
+    "locals": ("NO_DYNAMIC_REFLECTION", "locals() reflection is forbidden in deterministic verifiers."),
+    "vars": ("NO_DYNAMIC_REFLECTION", "vars() reflection is forbidden in deterministic verifiers."),
+    "setattr": ("NO_DYNAMIC_REFLECTION", "setattr() dynamic mutation is forbidden in deterministic verifiers."),
+    "delattr": ("NO_DYNAMIC_REFLECTION", "delattr() dynamic mutation is forbidden in deterministic verifiers."),
+    "attrgetter": ("NO_DYNAMIC_REFLECTION", "operator.attrgetter() dynamic reflection is forbidden in verifiers."),
+    "methodcaller": ("NO_DYNAMIC_REFLECTION", "operator.methodcaller() dynamic reflection is forbidden in verifiers."),
+}
+
+_FORBIDDEN_BARE_BUILTIN_LOADS: dict[str, tuple[str, str]] = {
+    "eval": _FORBIDDEN_DIRECT_CALLS["eval"],
+    "exec": _FORBIDDEN_DIRECT_CALLS["exec"],
+    "compile": _FORBIDDEN_DIRECT_CALLS["compile"],
+    "__import__": _FORBIDDEN_DIRECT_CALLS["__import__"],
+    "open": _FORBIDDEN_DIRECT_CALLS["open"],
+    "input": _FORBIDDEN_DIRECT_CALLS["input"],
+    "breakpoint": _FORBIDDEN_DIRECT_CALLS["breakpoint"],
+    "__builtins__": ("NO_DYNAMIC_REFLECTION", "Direct __builtins__ access is forbidden in verifiers."),
+}
+
+_FORBIDDEN_DUNDER_ATTRS: set[str] = {
+    "__subclasses__",
+    "__globals__",
+    "__builtins__",
+    "__code__",
+    "__closure__",
+    "__loader__",
+    "__spec__",
+    "__import__",
+    "__bases__",
+    "__mro__",
+    "gi_frame",
+    "f_globals",
+    "f_builtins",
+    "cr_frame",
+    "ag_frame",
 }
 
 _CLOCK_FUNCS: set[str] = {
@@ -100,6 +184,9 @@ _CLOCK_FUNCS: set[str] = {
     "perf_counter_ns",
     "process_time",
     "process_time_ns",
+    "clock_gettime",
+    "clock_gettime_ns",
+    "sleep",
     "now",
     "utcnow",
     "today",
@@ -125,15 +212,22 @@ _DANGEROUS_REFLECTION_TARGETS: set[str] = {
     "httpx",
     "openai",
     "anthropic",
+    "ctypes",
+    "pathlib",
+    "threading",
+    "asyncio",
 }
 
 _DANGEROUS_REFLECTION_ATTRS: set[str] = (
     set(_FORBIDDEN_DIRECT_CALLS.keys())
     | _CLOCK_FUNCS
-    | {"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+    | _FORBIDDEN_DUNDER_ATTRS
+    | {"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "modules"}
 )
 
 _VERIFIER_FUNC_NAMES: set[str] = {"verify", "evaluate", "score"}
+
+_MUTABLE_DEFAULT_CALLS: set[str] = {"list", "dict", "set", "bytearray"}
 
 
 def _dotted_expr(node: ast.AST) -> str | None:
@@ -147,15 +241,138 @@ def _dotted_expr(node: ast.AST) -> str | None:
 
 
 def _is_constant_literal(node: ast.AST, local_consts: dict[str, Any]) -> tuple[bool, Any]:
-    """Return (is_const, value) for simple constant expressions or locally bound constants."""
+    """Safely evaluate pure constant expressions or locally bound constants."""
     if isinstance(node, ast.Constant):
         return True, node.value
     if isinstance(node, ast.Name) and node.id in local_consts:
         return True, local_consts[node.id]
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+    if isinstance(node, ast.UnaryOp):
         ok, val = _is_constant_literal(node.operand, local_consts)
-        if ok and isinstance(val, (int, float)) and not isinstance(val, bool):
-            return True, (-val if isinstance(node.op, ast.USub) else val)
+        if not ok:
+            return False, None
+        if isinstance(node.op, ast.Not):
+            return True, not val
+        if isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True, (-val if isinstance(node.op, ast.USub) else +val)
+        return False, None
+    if isinstance(node, ast.BinOp):
+        ok_l, left = _is_constant_literal(node.left, local_consts)
+        ok_r, right = _is_constant_literal(node.right, local_consts)
+        if not (ok_l and ok_r):
+            return False, None
+        try:
+            if isinstance(node.op, ast.Add):
+                return True, left + right
+            if isinstance(node.op, ast.Sub):
+                return True, left - right
+            if isinstance(node.op, ast.Mult):
+                return True, left * right
+            if isinstance(node.op, ast.Div) and right != 0:
+                return True, left / right
+            if isinstance(node.op, ast.FloorDiv) and right != 0:
+                return True, left // right
+            if isinstance(node.op, ast.Mod) and right != 0:
+                return True, left % right
+            if isinstance(node.op, ast.Pow) and isinstance(right, (int, float)) and abs(right) <= 64:
+                return True, left**right
+        except Exception:
+            return False, None
+        return False, None
+    if isinstance(node, ast.BoolOp):
+        vals = []
+        for v in node.values:
+            ok, ev = _is_constant_literal(v, local_consts)
+            if not ok:
+                return False, None
+            vals.append(ev)
+        if isinstance(node.op, ast.And):
+            cur = vals[0]
+            for v in vals[1:]:
+                cur = cur and v
+            return True, cur
+        if isinstance(node.op, ast.Or):
+            cur = vals[0]
+            for v in vals[1:]:
+                cur = cur or v
+            return True, cur
+        return False, None
+    if isinstance(node, ast.Compare):
+        ok_l, left = _is_constant_literal(node.left, local_consts)
+        if not ok_l:
+            return False, None
+        cur = left
+        for op, comp in zip(node.ops, node.comparators):
+            ok_r, right = _is_constant_literal(comp, local_consts)
+            if not ok_r:
+                return False, None
+            try:
+                if isinstance(op, ast.Eq):
+                    res = cur == right
+                elif isinstance(op, ast.NotEq):
+                    res = cur != right
+                elif isinstance(op, ast.Lt):
+                    res = cur < right
+                elif isinstance(op, ast.LtE):
+                    res = cur <= right
+                elif isinstance(op, ast.Gt):
+                    res = cur > right
+                elif isinstance(op, ast.GtE):
+                    res = cur >= right
+                elif isinstance(op, ast.Is):
+                    res = cur is right
+                elif isinstance(op, ast.IsNot):
+                    res = cur is not right
+                elif isinstance(op, ast.In):
+                    res = cur in right
+                elif isinstance(op, ast.NotIn):
+                    res = cur not in right
+                else:
+                    return False, None
+            except Exception:
+                return False, None
+            if not res:
+                return True, False
+            cur = right
+        return True, True
+    if isinstance(node, ast.IfExp):
+        ok_t, test_val = _is_constant_literal(node.test, local_consts)
+        ok_b, body_val = _is_constant_literal(node.body, local_consts)
+        ok_o, orelse_val = _is_constant_literal(node.orelse, local_consts)
+        if ok_t and ok_b and ok_o:
+            return True, (body_val if test_val else orelse_val)
+        return False, None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        fn = node.func.id
+        if fn in {"bool", "int", "float"} and len(node.args) == 1:
+            ok, val = _is_constant_literal(node.args[0], local_consts)
+            if ok:
+                try:
+                    return True, {"bool": bool, "int": int, "float": float}[fn](val)
+                except Exception:
+                    return False, None
+        if fn in {"all", "any"} and len(node.args) == 1:
+            arg = node.args[0]
+            ok, val = _is_constant_literal(arg, local_consts)
+            if ok and isinstance(val, (tuple, list)):
+                return True, (all(val) if fn == "all" else any(val))
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp)) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if not gen.ifs:
+            ok_elt, elt_val = _is_constant_literal(node.elt, local_consts)
+            if ok_elt:
+                if (
+                    isinstance(gen.iter, ast.Call)
+                    and isinstance(gen.iter.func, ast.Name)
+                    and gen.iter.func.id == "range"
+                    and len(gen.iter.args) == 1
+                ):
+                    ok_n, n_val = _is_constant_literal(gen.iter.args[0], local_consts)
+                    if ok_n and isinstance(n_val, int) and 0 <= n_val <= 100:
+                        return True, tuple(elt_val for _ in range(n_val))
+                else:
+                    ok_it, it_val = _is_constant_literal(gen.iter, local_consts)
+                    if ok_it and isinstance(it_val, (tuple, list)) and len(it_val) <= 100:
+                        return True, tuple(elt_val for _ in it_val)
     if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
         if isinstance(node, ast.Dict):
             keys_ok = all(k is not None and _is_constant_literal(k, local_consts)[0] for k in node.keys)
@@ -193,13 +410,18 @@ def _is_hardcoded_success_value(node: ast.AST | None, local_consts: dict[str, An
                     kw.arg == "passed" and _is_constant_literal(kw.value, local_consts) == (True, True)
                     for kw in node.keywords
                 )
+                if not passed_true:
+                    # Positional check: VerificationResult(True, ...) or CheckEvidence(id, cat, True, ...)
+                    pos_idx = 0 if short == "VerificationResult" else 2
+                    if len(node.args) > pos_idx and _is_constant_literal(node.args[pos_idx], local_consts) == (True, True):
+                        passed_true = True
                 if passed_true:
                     return True, f"{short}(passed=True, ...)"
     return False, ""
 
 
 def _collect_direct_returns(body: list[ast.stmt]) -> list[ast.Return]:
-    """Collect Return statements belonging directly to a function (not nested defs)."""
+    """Collect Return statements belonging directly to a function (including match/case & try/except*)."""
     returns: list[ast.Return] = []
 
     def _visit(stmts: list[ast.stmt]) -> None:
@@ -213,32 +435,97 @@ def _collect_direct_returns(body: list[ast.stmt]) -> list[ast.Return]:
                 sub = getattr(stmt, field_name, None)
                 if isinstance(sub, list):
                     _visit(sub)
-            if isinstance(stmt, ast.Try):
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 for handler in stmt.handlers:
                     _visit(handler.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
 
     _visit(body)
     return returns
 
 
-def _param_names_used(body: list[ast.stmt], param_names: set[str]) -> bool:
-    """Return True if any parameter name is loaded anywhere in the function body."""
-    if not param_names:
+def _has_direct_raise_or_assert(body: list[ast.stmt]) -> bool:
+    """Return True if a function body directly contains a raise or assert (outside nested defs)."""
+    found = False
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        nonlocal found
+        for stmt in stmts:
+            if found:
+                return
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, (ast.Raise, ast.Assert)):
+                found = True
+                return
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for handler in stmt.handlers:
+                    _visit(handler.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(body)
+    return found
+
+
+def _collect_local_consts(body: list[ast.stmt]) -> dict[str, Any]:
+    local_consts: dict[str, Any] = {}
+
+    def _walk_expr(expr: ast.AST) -> None:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                ok, val = _is_constant_literal(sub.value, local_consts)
+                if ok:
+                    local_consts[sub.target.id] = val
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                ok, val = _is_constant_literal(stmt.value, local_consts)
+                if ok:
+                    local_consts[stmt.targets[0].id] = val
+                else:
+                    local_consts.pop(stmt.targets[0].id, None)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                ok, val = _is_constant_literal(stmt.value, local_consts)
+                if ok:
+                    local_consts[stmt.target.id] = val
+                else:
+                    local_consts.pop(stmt.target.id, None)
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.expr):
+                    _walk_expr(child)
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for handler in stmt.handlers:
+                    _visit(handler.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(body)
+    return local_consts
+
+
+def _is_mutable_default_expr(node: ast.AST | None) -> bool:
+    if node is None:
         return False
-
-    class _RefFinder(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self.used = False
-
-        def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load) and node.id in param_names:
-                self.used = True
-
-    finder = _RefFinder()
-    for stmt in body:
-        finder.visit(stmt)
-        if finder.used:
-            return True
+    if isinstance(node, (ast.List, ast.Dict, ast.Set)):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _MUTABLE_DEFAULT_CALLS:
+        return True
     return False
 
 
@@ -263,38 +550,26 @@ def _audit_function_hardcoded_success(
     )
     param_names = {a.arg for a in all_args if a.arg not in {"self", "cls"}}
 
-    local_consts: dict[str, Any] = {}
-    for stmt in non_doc_body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            ok, val = _is_constant_literal(stmt.value, local_consts)
-            if ok:
-                local_consts[stmt.targets[0].id] = val
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            ok, val = _is_constant_literal(stmt.value, local_consts)
-            if ok:
-                local_consts[stmt.target.id] = val
-
+    local_consts = _collect_local_consts(non_doc_body)
     returns = _collect_direct_returns(non_doc_body)
     if not returns:
         return
 
-    # Single-statement hardcoded success return in verifier-like function (or any function that ignores all args).
-    uses_params = _param_names_used(non_doc_body, param_names)
     is_named_verifier = (
         node.name in _VERIFIER_FUNC_NAMES
         or node.name.startswith(("_check_", "check_", "verify_", "evaluate_", "score_"))
     )
 
-    if not uses_params and (is_named_verifier or len(param_names) > 0):
+    if is_named_verifier or len(param_names) > 0:
         checked = [_is_hardcoded_success_value(r.value, local_consts) for r in returns]
-        if all(is_hc for is_hc, _ in checked):
+        if all(is_hc for is_hc, _ in checked) and not _has_direct_raise_or_assert(non_doc_body):
             desc = checked[0][1]
             findings.append(
                 StaticAuditFinding(
                     "HARDCODED_SUCCESS",
                     "error",
                     returns[0].lineno,
-                    f"Function '{node.name}' returns a hardcoded success constant ({desc}) without inspecting inputs.",
+                    f"Function '{node.name}' unconditionally returns a hardcoded success constant ({desc}).",
                 )
             )
 
@@ -304,29 +579,66 @@ def _audit_lambda_hardcoded_success(
     label: str,
     findings: list[StaticAuditFinding],
 ) -> None:
-    all_args = (
-        list(node.args.posonlyargs)
-        + list(node.args.args)
-        + list(node.args.kwonlyargs)
-        + ([node.args.vararg] if node.args.vararg else [])
-        + ([node.args.kwarg] if node.args.kwarg else [])
-    )
-    param_names = {a.arg for a in all_args}
-    uses_params = any(
-        isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in param_names
-        for sub in ast.walk(node.body)
-    )
-    if not uses_params:
-        is_hc, desc = _is_hardcoded_success_value(node.body, {})
-        if is_hc:
+    is_hc, desc = _is_hardcoded_success_value(node.body, {})
+    if is_hc:
+        findings.append(
+            StaticAuditFinding(
+                "HARDCODED_SUCCESS",
+                "error",
+                node.lineno,
+                f"Lambda '{label}' returns a hardcoded success constant ({desc}).",
+            )
+        )
+
+
+def _audit_exception_swallowing(
+    node: ast.AST,
+    local_consts: dict[str, Any],
+    findings: list[StaticAuditFinding],
+) -> None:
+    handlers = getattr(node, "handlers", ())
+    for handler in handlers:
+        handler_returns = _collect_direct_returns(handler.body)
+        for ret in handler_returns:
+            is_hc, desc = _is_hardcoded_success_value(ret.value, local_consts)
+            if is_hc:
+                findings.append(
+                    StaticAuditFinding(
+                        "EXCEPTION_SWALLOWING",
+                        "error",
+                        ret.lineno,
+                        f"Exception handler swallows failure and returns hardcoded success ({desc}).",
+                    )
+                )
+        # Also detect bare `except:` or broad `except Exception:` that silently passes.
+        is_broad = handler.type is None or (
+            isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"}
+        )
+        non_noop = [
+            s
+            for s in handler.body
+            if not isinstance(s, ast.Pass)
+            and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+        ]
+        if is_broad and not non_noop:
             findings.append(
                 StaticAuditFinding(
-                    "HARDCODED_SUCCESS",
+                    "EXCEPTION_SWALLOWING",
                     "error",
-                    node.lineno,
-                    f"Lambda '{label}' returns a hardcoded success constant ({desc}) without inspecting inputs.",
+                    handler.lineno,
+                    "Broad except handler silently suppresses exceptions with pass.",
                 )
             )
+
+
+def _is_set_expr(node: ast.AST, set_vars: set[str]) -> bool:
+    if isinstance(node, (ast.Set, ast.SetComp)):
+        return True
+    if isinstance(node, ast.Name) and node.id in set_vars:
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"set", "frozenset"}:
+        return True
+    return False
 
 
 def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
@@ -342,9 +654,11 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
             seen_keys.add(key)
             findings.append(StaticAuditFinding(rule_id, severity, line, message))
 
-    # Pass 1: collect import and simple assignment aliases across the module.
+    # Pass 1: collect imports, simple/walrus/annotated assignment aliases, set vars, and Path vars.
     module_aliases: dict[str, str] = {}
     symbol_aliases: dict[str, str] = {}
+    set_vars: set[str] = set()
+    path_vars: set[str] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -388,7 +702,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         node.lineno,
                         f"Wall-clock import '{fq}' breaks verifier determinism.",
                     )
-                elif mod == "uuid" and alias.name in {"uuid1", "uuid4"}:
+                elif mod == "uuid" and alias.name in {"uuid1", "uuid4", "uuid6", "uuid7", "uuid8", "getnode"}:
                     _add(
                         "NO_RANDOM",
                         "error",
@@ -398,33 +712,99 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                 elif mod == "builtins" and alias.name in _FORBIDDEN_DIRECT_CALLS:
                     rule_id, msg = _FORBIDDEN_DIRECT_CALLS[alias.name]
                     _add(rule_id, "error", node.lineno, msg)
+                elif mod == "operator" and alias.name in {"attrgetter", "methodcaller"}:
+                    rule_id, msg = _FORBIDDEN_DIRECT_CALLS[alias.name]
+                    _add(rule_id, "error", node.lineno, msg)
 
         elif isinstance(node, ast.Assign):
             rhs = _dotted_expr(node.value)
+            is_set = isinstance(node.value, (ast.Set, ast.SetComp)) or (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id in {"set", "frozenset"}
+            )
+            is_path = isinstance(node.value, ast.Call) and (
+                (_dotted_expr(node.value.func) or "").endswith("Path")
+            )
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if rhs is not None:
+                        symbol_aliases[target.id] = rhs
+                    if is_set:
+                        set_vars.add(target.id)
+                    if is_path:
+                        path_vars.add(target.id)
+
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            rhs = _dotted_expr(node.value)
             if rhs is not None:
-                resolved_rhs = symbol_aliases.get(rhs, module_aliases.get(rhs, rhs))
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        symbol_aliases[target.id] = resolved_rhs
-            elif isinstance(node.value, ast.Lambda):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        _audit_lambda_hardcoded_success(node.value, target.id, findings)
+                symbol_aliases[node.target.id] = rhs
+            if isinstance(node.value, (ast.Set, ast.SetComp)):
+                set_vars.add(node.target.id)
+            if isinstance(node.value, ast.Call) and (_dotted_expr(node.value.func) or "").endswith("Path"):
+                path_vars.add(node.target.id)
+
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            rhs = _dotted_expr(node.value)
+            if rhs is not None:
+                symbol_aliases[node.target.id] = rhs
+            if isinstance(node.value, (ast.Set, ast.SetComp)):
+                set_vars.add(node.target.id)
 
     def _resolve_dotted(expr: str) -> str:
-        parts = expr.split(".")
-        head = parts[0]
-        if head in symbol_aliases:
-            base = symbol_aliases[head]
-            return ".".join([base, *parts[1:]]) if len(parts) > 1 else base
-        if head in module_aliases:
-            base = module_aliases[head]
-            return ".".join([base, *parts[1:]]) if len(parts) > 1 else base
-        return expr
+        cur = expr
+        for _ in range(16):
+            parts = cur.split(".")
+            head = parts[0]
+            nxt_base = symbol_aliases.get(head, module_aliases.get(head))
+            if nxt_base is None or nxt_base == head:
+                break
+            nxt = ".".join([nxt_base, *parts[1:]]) if len(parts) > 1 else nxt_base
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
 
-    # Pass 2: audit calls, attribute accesses, subscripts, and function/lambda definitions.
+    # Fixpoint resolve stored aliases.
+    for k in list(symbol_aliases.keys()):
+        symbol_aliases[k] = _resolve_dotted(symbol_aliases[k])
+
+    # Pass 2: audit calls, names, attributes, subscripts, mutable state, control flow, and functions.
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in _FORBIDDEN_BARE_BUILTIN_LOADS:
+                rule_id, msg = _FORBIDDEN_BARE_BUILTIN_LOADS[node.id]
+                _add(rule_id, "error", node.lineno, msg)
+
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            kind = "global" if isinstance(node, ast.Global) else "nonlocal"
+            _add(
+                "NO_MUTABLE_STATE",
+                "error",
+                node.lineno,
+                f"Mutable {kind} state ({', '.join(node.names)}) breaks verifier purity and idempotency.",
+            )
+
+        elif isinstance(node, ast.For):
+            if _is_set_expr(node.iter, set_vars):
+                _add(
+                    "NON_DETERMINISTIC_SET_ORDER",
+                    "error",
+                    node.lineno,
+                    "Iterating directly over an unsorted set is non-deterministic; wrap in sorted(...).",
+                )
+
+        elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            _audit_exception_swallowing(node, {}, findings)
+
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_DUNDER_ATTRS:
+                _add(
+                    "NO_DYNAMIC_REFLECTION",
+                    "error",
+                    node.lineno,
+                    f"Reflection/frame attribute '.{node.attr}' is forbidden in deterministic verifiers.",
+                )
             dotted = _dotted_expr(node)
             if dotted:
                 resolved = _resolve_dotted(dotted)
@@ -435,31 +815,53 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         node.lineno,
                         "numpy.random usage breaks verifier determinism.",
                     )
+                if resolved == "sys.modules" or resolved.startswith("sys.modules."):
+                    _add(
+                        "NO_DYNAMIC_REFLECTION",
+                        "error",
+                        node.lineno,
+                        "Accessing sys.modules is forbidden in deterministic verifiers.",
+                    )
 
         elif isinstance(node, ast.Subscript):
-            # Catch __builtins__["eval"], globals()["eval"], vars(os)["system"], etc.
             base_expr = _dotted_expr(node.value)
+            resolved_base = _resolve_dotted(base_expr) if base_expr else ""
+            base_root = resolved_base.split(".")[0] if resolved_base else ""
             is_globals_call = (
                 isinstance(node.value, ast.Call)
                 and isinstance(node.value.func, ast.Name)
                 and node.value.func.id in {"globals", "locals", "vars"}
             )
-            if is_globals_call or (base_expr and base_expr.split(".")[0] in {"__builtins__", "builtins"}):
+            if is_globals_call or base_root in {"__builtins__", "builtins", "sys"}:
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                    if node.slice.value in _DANGEROUS_REFLECTION_ATTRS:
+                    if node.slice.value in _DANGEROUS_REFLECTION_ATTRS or base_root in {"__builtins__", "builtins", "sys"}:
                         _add(
                             "NO_DYNAMIC_REFLECTION",
                             "error",
                             node.lineno,
-                            f"Dynamic lookup of forbidden symbol '{node.slice.value}' is disallowed.",
+                            f"Dynamic lookup '{resolved_base or 'scope'}[{node.slice.value!r}]' is disallowed.",
                         )
-                elif base_expr and base_expr.split(".")[0] in {"__builtins__", "builtins"}:
+                else:
                     _add(
                         "NO_DYNAMIC_REFLECTION",
                         "error",
                         node.lineno,
-                        "Dynamic subscript access on builtins is disallowed in verifiers.",
+                        "Dynamic subscript access on builtins/scope/sys is disallowed in verifiers.",
                     )
+            # Flag indexing directly into list(set_expr)[0] / tuple(set_expr)[0]
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id in {"list", "tuple"}
+                and len(node.value.args) == 1
+                and _is_set_expr(node.value.args[0], set_vars)
+            ):
+                _add(
+                    "NON_DETERMINISTIC_SET_ORDER",
+                    "error",
+                    node.lineno,
+                    "Indexing into an unsorted set conversion is non-deterministic; use sorted(...).",
+                )
 
         elif isinstance(node, ast.Call):
             dotted = _dotted_expr(node.func)
@@ -468,24 +870,61 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                 node.func.attr if isinstance(node.func, ast.Attribute) else ""
             )
 
-            # Check getattr(...) reflection bypasses.
+            # Check getattr(...) reflection bypasses (including dynamic/computed attribute names).
             if leaf_name == "getattr" and len(node.args) >= 2:
                 target_expr = _dotted_expr(node.args[0]) or ""
                 resolved_target = _resolve_dotted(target_expr).split(".")[0] if target_expr else ""
                 attr_arg = node.args[1]
-                attr_val = attr_arg.value if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) else None
+                is_const_str = isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)
+                attr_val = attr_arg.value if is_const_str else None
                 if (
-                    resolved_target in _DANGEROUS_REFLECTION_TARGETS
+                    not is_const_str
+                    or resolved_target in _DANGEROUS_REFLECTION_TARGETS
                     or (attr_val is not None and attr_val in _DANGEROUS_REFLECTION_ATTRS)
                 ):
                     _add(
                         "NO_DYNAMIC_REFLECTION",
                         "error",
                         node.lineno,
-                        f"getattr() targeting '{resolved_target or target_expr}.{attr_val or '*'}' is forbidden.",
+                        f"getattr() targeting '{resolved_target or target_expr}.{attr_val or '<dynamic>'}' is forbidden.",
                     )
 
-            # Check bare filesystem existence checks (os.path.exists, aliased exists, Path.exists).
+            # Check `.get(...)` on builtins / sys.modules / globals() / locals() / vars().
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                recv_expr = _dotted_expr(node.func.value)
+                recv_resolved = _resolve_dotted(recv_expr) if recv_expr else ""
+                recv_root = recv_resolved.split(".")[0] if recv_resolved else ""
+                recv_is_scope_call = (
+                    isinstance(node.func.value, ast.Call)
+                    and isinstance(node.func.value.func, ast.Name)
+                    and node.func.value.func.id in {"globals", "locals", "vars"}
+                )
+                if recv_is_scope_call or recv_root in {"__builtins__", "builtins", "sys"}:
+                    _add(
+                        "NO_DYNAMIC_REFLECTION",
+                        "error",
+                        node.lineno,
+                        "Dynamic .get() lookup on builtins/scope/sys is forbidden in verifiers.",
+                    )
+
+            # Check next(iter(<set>)) non-deterministic set pick.
+            if (
+                leaf_name == "next"
+                and len(node.args) >= 1
+                and isinstance(node.args[0], ast.Call)
+                and isinstance(node.args[0].func, ast.Name)
+                and node.args[0].func.id == "iter"
+                and len(node.args[0].args) == 1
+                and _is_set_expr(node.args[0].args[0], set_vars)
+            ):
+                _add(
+                    "NON_DETERMINISTIC_SET_ORDER",
+                    "error",
+                    node.lineno,
+                    "next(iter(<set>)) depends on hash iteration order; use min()/sorted().",
+                )
+
+            # Check bare filesystem existence checks (os.path.exists, aliased exists, Path.exists, p.exists).
             if resolved == "os.path.exists" or (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "exists"
@@ -494,6 +933,10 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                     or (
                         isinstance(node.func.value, ast.Call)
                         and (_dotted_expr(node.func.value.func) or "").endswith("Path")
+                    )
+                    or (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in path_vars
                     )
                 )
             ):
@@ -504,7 +947,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                     "Filesystem .exists() detected; ensure content/property checks accompany existence checks.",
                 )
 
-            # Check wall-clock calls (both attribute `.time()` / `.now()` and direct/aliased imports).
+            # Check wall-clock calls (attribute, direct, or multi-hop aliased imports).
             if leaf_name in _CLOCK_FUNCS and (
                 isinstance(node.func, ast.Attribute)
                 or resolved.startswith(("time.", "datetime."))
@@ -521,19 +964,44 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                 rule_id, msg = _FORBIDDEN_DIRECT_CALLS[leaf_name]
                 _add(rule_id, "error", node.lineno, msg)
 
-            # Check lambdas passed directly to StatePredicateCheck / PolicyAssertion.
-            if leaf_name in {"StatePredicateCheck", "PolicyAssertion"}:
-                for arg in node.args:
-                    if isinstance(arg, ast.Lambda):
-                        _audit_lambda_hardcoded_success(arg, f"{leaf_name}<lambda>", findings)
-                for kw in node.keywords:
-                    if isinstance(kw.value, ast.Lambda):
-                        _audit_lambda_hardcoded_success(kw.value, f"{leaf_name}.{kw.arg}<lambda>", findings)
-
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.AsyncFunctionDef):
+                _add(
+                    "NO_CONCURRENCY",
+                    "error",
+                    node.lineno,
+                    f"Async verifier function '{node.name}' is forbidden; verifiers must be synchronous and deterministic.",
+                )
+            for default in list(node.args.defaults) + list(node.args.kw_defaults):
+                if _is_mutable_default_expr(default):
+                    _add(
+                        "NO_MUTABLE_DEFAULT",
+                        "error",
+                        node.lineno,
+                        f"Function '{node.name}' uses a mutable default argument, breaking purity/idempotency.",
+                    )
             _audit_function_hardcoded_success(node, findings)
 
-    return findings
+        elif isinstance(node, ast.Lambda):
+            for default in list(node.args.defaults) + list(node.args.kw_defaults):
+                if _is_mutable_default_expr(default):
+                    _add(
+                        "NO_MUTABLE_DEFAULT",
+                        "error",
+                        node.lineno,
+                        "Lambda uses a mutable default argument, breaking purity/idempotency.",
+                    )
+            _audit_lambda_hardcoded_success(node, "<lambda>", findings)
+
+    # Deduplicate while preserving order
+    deduped: list[StaticAuditFinding] = []
+    seen_out: set[tuple[str, str, int, str]] = set()
+    for f in findings:
+        key = (f.rule_id, f.severity, f.line, f.message)
+        if key not in seen_out:
+            seen_out.add(key)
+            deduped.append(f)
+    return deduped
 
 
 def _audit_code_object(code_obj: Any, findings: list[StaticAuditFinding]) -> None:
@@ -550,10 +1018,28 @@ def _audit_code_object(code_obj: Any, findings: list[StaticAuditFinding]) -> Non
             elif root in _FORBIDDEN_IMPORTS:
                 rule_id, msg = _FORBIDDEN_IMPORTS[root]
                 findings.append(StaticAuditFinding(rule_id, "error", line, msg))
+        elif op in {"STORE_GLOBAL", "STORE_DEREF"} and isinstance(arg, str):
+            findings.append(
+                StaticAuditFinding(
+                    "NO_MUTABLE_STATE",
+                    "error",
+                    line,
+                    f"Bytecode mutates global/closure variable '{arg}'.",
+                )
+            )
         elif op in {"LOAD_GLOBAL", "LOAD_ATTR", "LOAD_METHOD", "IMPORT_FROM"} and isinstance(arg, str):
             if arg in _FORBIDDEN_DIRECT_CALLS:
                 rule_id, msg = _FORBIDDEN_DIRECT_CALLS[arg]
                 findings.append(StaticAuditFinding(rule_id, "error", line, msg))
+            elif arg in _FORBIDDEN_DUNDER_ATTRS or arg in {"getattr", "__builtins__"}:
+                findings.append(
+                    StaticAuditFinding(
+                        "NO_DYNAMIC_REFLECTION",
+                        "error",
+                        line,
+                        f"Bytecode references forbidden reflection symbol '{arg}'.",
+                    )
+                )
             elif op in {"LOAD_ATTR", "LOAD_METHOD"} and arg in _CLOCK_FUNCS:
                 findings.append(
                     StaticAuditFinding(
@@ -583,7 +1069,6 @@ def _audit_single_target(target: Any, findings: list[StaticAuditFinding]) -> Non
     try:
         findings.extend(audit_verifier_source(source))
     except SyntaxError:
-        # e.g. inline lambda extracted from a multi-token call line; try parsing the lambda slice.
         idx = source.find("lambda")
         if idx != -1:
             snippet = source[idx:].strip().rstrip(",)")
@@ -596,23 +1081,43 @@ def _audit_single_target(target: Any, findings: list[StaticAuditFinding]) -> Non
 
 
 def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
-    """Recursively inspect a live verifier (including CompositeVerifier checks, factories, and evaluators)."""
+    """Recursively inspect a live verifier (including CompositeVerifier checks, factories, partials, and helpers)."""
     findings: list[StaticAuditFinding] = []
     visited: set[int] = set()
 
+    def _is_framework_internal(mod_name: str) -> bool:
+        return mod_name.startswith(("env_factory.verifier.", "env_factory.core."))
+
     def _walk_obj(item: Any) -> None:
-        if item is None:
+        if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
             return
         oid = id(item)
         if oid in visited:
             return
         visited.add(oid)
 
+        if isinstance(item, functools.partial):
+            _walk_obj(item.func)
+            for a in item.args:
+                _walk_obj(a)
+            for v in (item.keywords or {}).values():
+                _walk_obj(v)
+            return
+
+        if isinstance(item, (list, tuple, set, frozenset)):
+            for elem in item:
+                _walk_obj(elem)
+            return
+
+        if isinstance(item, dict):
+            for v in item.values():
+                _walk_obj(v)
+            return
+
         if inspect.ismodule(item) or inspect.isclass(item) or inspect.isfunction(item) or inspect.ismethod(item):
             target = item.__func__ if inspect.ismethod(item) else item
             mod_name = getattr(target, "__module__", "") or ""
-            # Avoid re-scanning our own framework internals when auditing a user verifier instance.
-            if not mod_name.startswith("env_factory.verifier."):
+            if not _is_framework_internal(mod_name):
                 _audit_single_target(target, findings)
 
             # Inspect closure freevars and same-module helper functions referenced by user callables.
@@ -623,37 +1128,32 @@ def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
                             val = cell.cell_contents
                         except ValueError:
                             continue
-                        if callable(val) or hasattr(val, "evaluate"):
-                            _walk_obj(val)
+                        _walk_obj(val)
                 fn_globals = getattr(target, "__globals__", {})
                 fn_mod = getattr(target, "__module__", None)
-                if fn_mod and not fn_mod.startswith("env_factory.verifier."):
+                if fn_mod and not _is_framework_internal(fn_mod):
                     for name in target.__code__.co_names:
                         ref = fn_globals.get(name)
                         if inspect.isfunction(ref) and getattr(ref, "__module__", None) == fn_mod:
                             _walk_obj(ref)
             return
 
-        # Instance object (e.g., CompositeVerifier, custom Verifier, or DeterministicCheck).
+        # Instance object (e.g., CompositeVerifier, custom Verifier, DeterministicCheck, or callable object).
         cls = item.__class__
-        if not (cls.__module__ or "").startswith("env_factory.verifier."):
+        cls_mod = cls.__module__ or ""
+        if not _is_framework_internal(cls_mod):
             _walk_obj(cls)
 
-        # Traverse CompositeVerifier / DeterministicCheck internals.
-        for attr in ("_static_checks", "_checks"):
-            checks = getattr(item, attr, None)
-            if isinstance(checks, (list, tuple)):
-                for chk in checks:
-                    _walk_obj(chk)
-
-        for attr in ("_dynamic_factory", "_evaluator", "_predicate"):
-            cb = getattr(item, attr, None)
-            if cb is not None:
-                _walk_obj(cb)
+        # Traverse all instance attributes so custom wrappers cannot hide evil callables under arbitrary names.
+        try:
+            inst_dict = vars(item)
+        except TypeError:
+            inst_dict = {}
+        for attr_val in inst_dict.values():
+            _walk_obj(attr_val)
 
     _walk_obj(obj)
 
-    # Deduplicate findings while preserving order.
     deduped: list[StaticAuditFinding] = []
     seen: set[tuple[str, str, int, str]] = set()
     for f in findings:

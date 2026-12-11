@@ -114,6 +114,11 @@ class EnvRunner:
         task: TaskSpec | None = None,
     ) -> Observation:
         """Reset environment deterministically for (seed, difficulty) or explicit world/task."""
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError(f"seed must be an int, got {type(seed).__name__}")
+        if isinstance(difficulty, bool) or not isinstance(difficulty, int):
+            raise TypeError(f"difficulty must be an int, got {type(difficulty).__name__}")
+
         min_d, max_d = self._world_spec.difficulty_range
         if not (min_d <= difficulty <= max_d):
             raise ValueError(
@@ -157,13 +162,16 @@ class EnvRunner:
         )
 
     def _validate_action(self, action: Action) -> str | None:
+        if _contains_non_finite_float(action.arguments):
+            return (
+                f"Invalid arguments for tool '{action.tool}': "
+                f"non-finite float values (NaN/Inf) are disallowed."
+            )
         if action.tool == "submit" and action.is_terminal:
             return None
         tool_spec = self._tool_map.get(action.tool)
         if tool_spec is None:
             return f"Unknown tool '{action.tool}'. Available: {sorted(self._tool_map)}"
-        if _contains_non_finite_float(action.arguments):
-            return f"Invalid arguments for tool '{action.tool}': non-finite float values (NaN/Inf) are disallowed."
         validator = self._tool_validators[action.tool]
         error = next(validator.iter_errors(action.arguments), None)
         if error is not None:
@@ -281,7 +289,7 @@ class EnvRunner:
         )
 
     def verify(self) -> VerificationResult:
-        """Run deterministic verifier without mutating environment state."""
+        """Run deterministic verifier without mutating environment state, trace, task, or spec."""
         if self._store is None or self._task is None:
             raise RuntimeError("EnvRunner.reset() must be called before verify().")
         if not self._verifier.is_deterministic:
@@ -292,22 +300,77 @@ class EnvRunner:
         snapshot_before_verify = self._store.hash()
         initial_copy = copy.deepcopy(self._initial_state)
         final_copy = self._store.read()
+        trace_copy = tuple(
+            rec.model_copy(
+                update={
+                    "action": rec.action.model_copy(
+                        update={"arguments": copy.deepcopy(rec.action.arguments)}
+                    ),
+                    "observation": rec.observation.model_copy(
+                        update={
+                            "visible_state": copy.deepcopy(rec.observation.visible_state),
+                            "tool_result": copy.deepcopy(rec.observation.tool_result),
+                        }
+                    ),
+                }
+            )
+            for rec in self._trace
+        )
+        task_copy = self._task.model_copy(
+            update={
+                "expected_state_patch": copy.deepcopy(self._task.expected_state_patch),
+                "verifier_config": copy.deepcopy(self._task.verifier_config),
+            }
+        )
+        spec_copy = self._world_spec.model_copy(
+            update={
+                "metadata": copy.deepcopy(self._world_spec.metadata),
+                "state_schema": copy.deepcopy(self._world_spec.state_schema),
+            }
+        )
+
+        def _ctx_digest() -> str:
+            return canonical_hash(
+                (
+                    tuple(
+                        (r.action.arguments, r.observation.visible_state, r.observation.tool_result)
+                        for r in trace_copy
+                    ),
+                    task_copy.expected_state_patch,
+                    task_copy.verifier_config,
+                    spec_copy.metadata,
+                    spec_copy.state_schema,
+                )
+            )
+
         init_hash_before = canonical_hash(initial_copy)
         final_hash_before = canonical_hash(final_copy)
+        ctx_hash_before = _ctx_digest()
 
         result = self._verifier.verify(
             initial_state=initial_copy,
             final_state=final_copy,
-            trace=tuple(self._trace),
-            task=self._task,
-            world_spec=self._world_spec,
+            trace=trace_copy,
+            task=task_copy,
+            world_spec=spec_copy,
         )
+        if not isinstance(result, VerificationResult):
+            raise RuntimeError(
+                f"Verifier.verify() must return VerificationResult, got {type(result).__name__}"
+            )
+        if not result.deterministic:
+            raise RuntimeError(
+                "Verifier returned deterministic=False; non-deterministic results are disallowed."
+            )
         if (
             self._store.hash() != snapshot_before_verify
             or canonical_hash(initial_copy) != init_hash_before
             or canonical_hash(final_copy) != final_hash_before
+            or _ctx_digest() != ctx_hash_before
         ):
-            raise RuntimeError("Verifier mutated environment state; verifiers must be pure.")
+            raise RuntimeError(
+                "Verifier mutated environment state or verification context; verifiers must be pure."
+            )
 
         enriched = result.model_copy(
             update={
@@ -348,6 +411,16 @@ class EnvRunner:
             )
         if snapshot.initial_state_hash and snapshot.initial_state_hash != self._initial_state_hash:
             raise ValueError("Snapshot initial_state_hash does not match active episode initial state.")
+        if snapshot.terminated and snapshot.truncated:
+            raise ValueError("Snapshot cannot have both terminated=True and truncated=True.")
+        max_steps = min(self._task.max_steps, self._world_spec.max_steps)
+        if snapshot.step_index > max_steps:
+            raise ValueError(
+                f"Snapshot step_index ({snapshot.step_index}) exceeds max_steps ({max_steps})."
+            )
+        if snapshot.step_index != snapshot.trace_length:
+            raise ValueError("Snapshot step_index does not match trace_length.")
+
         computed_hash = canonical_hash(snapshot.state)
         if computed_hash != snapshot.state_hash:
             raise ValueError("Snapshot state_hash does not match canonical_hash(snapshot.state).")
@@ -355,25 +428,55 @@ class EnvRunner:
         if snapshot.trace is not None:
             if len(snapshot.trace) != snapshot.trace_length:
                 raise ValueError("Snapshot trace_length does not match len(snapshot.trace).")
-            if snapshot.step_index != snapshot.trace_length:
-                raise ValueError("Snapshot step_index does not match trace_length.")
             if snapshot.trace:
-                if snapshot.trace[-1].state_hash_after != snapshot.state_hash:
+                expected_prev = self._initial_state_hash
+                for idx, rec in enumerate(snapshot.trace):
+                    if rec.step_index != idx + 1:
+                        raise ValueError(
+                            f"Snapshot trace step_index mismatch at position {idx}: "
+                            f"expected {idx + 1}, got {rec.step_index}."
+                        )
+                    if rec.state_hash_before != expected_prev:
+                        raise ValueError(
+                            f"Snapshot trace hash chain broken at step {rec.step_index}."
+                        )
+                    if rec.terminated and rec.truncated:
+                        raise ValueError(
+                            f"Snapshot trace step {rec.step_index} cannot be both terminated and truncated."
+                        )
+                    if idx < len(snapshot.trace) - 1 and (rec.terminated or rec.truncated):
+                        raise ValueError(
+                            f"Snapshot trace has terminal step {rec.step_index} before end of trace."
+                        )
+                    expected_prev = rec.state_hash_after
+                last = snapshot.trace[-1]
+                if last.state_hash_after != snapshot.state_hash:
                     raise ValueError("Snapshot trace tail state_hash_after does not match state_hash.")
-            elif snapshot.state_hash != self._initial_state_hash:
-                raise ValueError("Empty-trace snapshot state_hash does not match initial_state_hash.")
+                if snapshot.terminated != last.terminated or snapshot.truncated != last.truncated:
+                    raise ValueError("Snapshot terminal flags do not match trace tail.")
+            else:
+                if snapshot.state_hash != self._initial_state_hash:
+                    raise ValueError("Empty-trace snapshot state_hash does not match initial_state_hash.")
+                if snapshot.terminated or snapshot.truncated:
+                    raise ValueError("Empty-trace snapshot cannot be terminated or truncated.")
             restored_trace = list(copy.deepcopy(snapshot.trace))
         else:
             if snapshot.trace_length > len(self._trace):
                 raise ValueError("Cannot restore forward beyond current recorded trace.")
             if snapshot.trace_length > 0:
-                if self._trace[snapshot.trace_length - 1].state_hash_after != snapshot.state_hash:
+                tail = self._trace[snapshot.trace_length - 1]
+                if tail.state_hash_after != snapshot.state_hash:
                     raise ValueError(
                         "Legacy snapshot state_hash does not match current trace at trace_length; "
                         "cross-branch restore requires a snapshot carrying its trace."
                     )
-            elif snapshot.state_hash != self._initial_state_hash:
-                raise ValueError("Snapshot state_hash does not match initial_state_hash.")
+                if snapshot.terminated != tail.terminated or snapshot.truncated != tail.truncated:
+                    raise ValueError("Legacy snapshot terminal flags do not match trace at trace_length.")
+            else:
+                if snapshot.state_hash != self._initial_state_hash:
+                    raise ValueError("Snapshot state_hash does not match initial_state_hash.")
+                if snapshot.terminated or snapshot.truncated:
+                    raise ValueError("Empty-trace snapshot cannot be terminated or truncated.")
             restored_trace = self._trace[: snapshot.trace_length]
 
         self._store.replace(snapshot.state)

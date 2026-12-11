@@ -20,6 +20,11 @@ def export_harbor_bundle(
     difficulty: int = 1,
 ) -> Path:
     """Write a Harbor-format task directory (task.toml, instruction.md, environment/, solution/, tests/)."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"seed must be an int, got {type(seed).__name__}")
+    if isinstance(difficulty, bool) or not isinstance(difficulty, int):
+        raise TypeError(f"difficulty must be an int, got {type(difficulty).__name__}")
+
     runner = EnvRunner(plugin)
     obs = runner.reset(seed, difficulty=difficulty)
     spec = runner.world_spec
@@ -56,21 +61,21 @@ def export_harbor_bundle(
         f"{obs.message}\n\n"
         "## Visible Initial State\n\n"
         "```json\n"
-        f"{json.dumps(obs.visible_state, indent=2, sort_keys=True)}\n"
+        f"{json.dumps(obs.visible_state, indent=2, sort_keys=True, allow_nan=False)}\n"
         "```\n"
     )
     (root / "instruction.md").write_text(instruction_md, encoding="utf-8")
 
     (root / "environment" / "initial_state.json").write_text(
-        json.dumps(world.initial_state, indent=2, sort_keys=True),
+        json.dumps(world.initial_state, indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
     (root / "environment" / "world_spec.json").write_text(
-        json.dumps(spec.model_dump(), indent=2, sort_keys=True),
+        json.dumps(spec.model_dump(), indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
     (root / "solution" / "oracle.json").write_text(
-        json.dumps([a.model_dump() for a in task.oracle_actions], indent=2, sort_keys=True),
+        json.dumps([a.model_dump() for a in task.oracle_actions], indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
 
@@ -83,6 +88,10 @@ import math
 import sys
 from pathlib import Path
 from typing import Any
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant disallowed: {token}")
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
@@ -112,8 +121,22 @@ def main() -> int:
     actual_path = Path(sys.argv[1])
 
     try:
-        expected = json.loads(expected_path.read_text(encoding="utf-8"))
-        actual = json.loads(actual_path.read_text(encoding="utf-8"))
+        expected = json.loads(
+            expected_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_nonfinite,
+        )
+        actual = json.loads(
+            actual_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_nonfinite,
+        )
+        initial = (
+            json.loads(
+                initial_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_nonfinite,
+            )
+            if initial_path.exists()
+            else None
+        )
     except Exception as exc:
         print(f"FAILED: could not load JSON: {exc}", file=sys.stderr)
         return 1
@@ -125,13 +148,14 @@ def main() -> int:
         print("FAILED: actual state must be a JSON object.", file=sys.stderr)
         return 1
 
-    if initial_path.exists():
-        initial = json.loads(initial_path.read_text(encoding="utf-8"))
-        if _strict_equal(initial, actual):
-            print("FAILED: final state is unchanged from initial_state.json.", file=sys.stderr)
-            return 1
+    if initial is not None and _strict_equal(initial, actual):
+        print("FAILED: final state is unchanged from initial_state.json.", file=sys.stderr)
+        return 1
 
     for dotted, val in expected.items():
+        if not isinstance(dotted, str) or not dotted:
+            print(f"FAILED: invalid path key {dotted!r}", file=sys.stderr)
+            return 1
         cur: Any = actual
         for part in dotted.split("."):
             if not isinstance(cur, dict) or part not in cur:
@@ -151,7 +175,7 @@ if __name__ == "__main__":
 '''
     (root / "tests" / "verify.py").write_text(verify_py, encoding="utf-8")
     (root / "tests" / "expected_state_patch.json").write_text(
-        json.dumps(task.expected_state_patch, indent=2, sort_keys=True),
+        json.dumps(task.expected_state_patch, indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
     return root
