@@ -47,6 +47,26 @@ def _contains_non_finite_float(value: Any) -> bool:
     return False
 
 
+def _sanitize_non_finite_floats(value: Any) -> Any:
+    """Replace NaN/Inf floats with deterministic JSON-safe string markers for rejected trace records."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "<non-finite:NaN>"
+        if math.isinf(value):
+            return "<non-finite:Infinity>" if value > 0 else "<non-finite:-Infinity>"
+        return value
+    if isinstance(value, dict):
+        return {
+            _sanitize_non_finite_floats(k): _sanitize_non_finite_floats(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_non_finite_floats(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_non_finite_floats(v) for v in value)
+    return value
+
+
 class EnvRunner:
     """Domain-agnostic runtime executing any VerticalPlugin deterministically."""
 
@@ -161,13 +181,20 @@ class EnvRunner:
             done=False,
         )
 
+    def _is_synthetic_submit(self, action: Action) -> bool:
+        return (
+            action.tool == "submit"
+            and action.is_terminal
+            and "submit" not in self._tool_map
+        )
+
     def _validate_action(self, action: Action) -> str | None:
         if _contains_non_finite_float(action.arguments):
             return (
                 f"Invalid arguments for tool '{action.tool}': "
                 f"non-finite float values (NaN/Inf) are disallowed."
             )
-        if action.tool == "submit" and action.is_terminal:
+        if self._is_synthetic_submit(action):
             return None
         tool_spec = self._tool_map.get(action.tool)
         if tool_spec is None:
@@ -198,7 +225,11 @@ class EnvRunner:
         if validation_error is not None:
             tool_error = validation_error
             tool_payload = {"ok": False, "error": validation_error}
-        elif parsed.tool == "submit" and parsed.is_terminal:
+            if _contains_non_finite_float(parsed.arguments):
+                parsed = parsed.model_copy(
+                    update={"arguments": _sanitize_non_finite_floats(parsed.arguments)}
+                )
+        elif self._is_synthetic_submit(parsed):
             terminated = True
             tool_payload = {"ok": True, "submitted": True}
         else:
@@ -320,12 +351,36 @@ class EnvRunner:
             update={
                 "expected_state_patch": copy.deepcopy(self._task.expected_state_patch),
                 "verifier_config": copy.deepcopy(self._task.verifier_config),
+                "oracle_actions": tuple(
+                    a.model_copy(update={"arguments": copy.deepcopy(a.arguments)})
+                    for a in self._task.oracle_actions
+                ),
+                "shortcut_probes": {
+                    k: tuple(
+                        a.model_copy(update={"arguments": copy.deepcopy(a.arguments)})
+                        for a in acts
+                    )
+                    for k, acts in self._task.shortcut_probes.items()
+                },
             }
         )
         spec_copy = self._world_spec.model_copy(
             update={
                 "metadata": copy.deepcopy(self._world_spec.metadata),
                 "state_schema": copy.deepcopy(self._world_spec.state_schema),
+                "tools": tuple(
+                    t.model_copy(
+                        update={
+                            "input_schema": copy.deepcopy(t.input_schema),
+                            "output_schema": copy.deepcopy(t.output_schema),
+                        }
+                    )
+                    for t in self._world_spec.tools
+                ),
+                "policies": tuple(
+                    p.model_copy(update={"params": copy.deepcopy(p.params)})
+                    for p in self._world_spec.policies
+                ),
             }
         )
 
@@ -338,8 +393,15 @@ class EnvRunner:
                     ),
                     task_copy.expected_state_patch,
                     task_copy.verifier_config,
+                    tuple(a.arguments for a in task_copy.oracle_actions),
+                    {
+                        k: tuple(a.arguments for a in acts)
+                        for k, acts in task_copy.shortcut_probes.items()
+                    },
                     spec_copy.metadata,
                     spec_copy.state_schema,
+                    tuple((t.input_schema, t.output_schema) for t in spec_copy.tools),
+                    tuple(p.params for p in spec_copy.policies),
                 )
             )
 
@@ -418,6 +480,14 @@ class EnvRunner:
             raise ValueError(
                 f"Snapshot step_index ({snapshot.step_index}) exceeds max_steps ({max_steps})."
             )
+        if snapshot.step_index == max_steps and not (snapshot.terminated or snapshot.truncated):
+            raise ValueError(
+                f"Snapshot at max_steps ({max_steps}) must have terminated=True or truncated=True."
+            )
+        if snapshot.truncated and snapshot.step_index < max_steps:
+            raise ValueError(
+                f"Snapshot cannot be truncated before max_steps ({snapshot.step_index} < {max_steps})."
+            )
         if snapshot.step_index != snapshot.trace_length:
             raise ValueError("Snapshot step_index does not match trace_length.")
 
@@ -444,9 +514,25 @@ class EnvRunner:
                         raise ValueError(
                             f"Snapshot trace step {rec.step_index} cannot be both terminated and truncated."
                         )
+                    if rec.truncated and rec.step_index < max_steps:
+                        raise ValueError(
+                            f"Snapshot trace step {rec.step_index} cannot be truncated before max_steps ({max_steps})."
+                        )
+                    if rec.step_index == max_steps and not (rec.terminated or rec.truncated):
+                        raise ValueError(
+                            f"Snapshot trace step {rec.step_index} at max_steps must be terminated or truncated."
+                        )
                     if idx < len(snapshot.trace) - 1 and (rec.terminated or rec.truncated):
                         raise ValueError(
                             f"Snapshot trace has terminal step {rec.step_index} before end of trace."
+                        )
+                    if rec.observation.step_index != rec.step_index:
+                        raise ValueError(
+                            f"Snapshot trace observation step_index mismatch at step {rec.step_index}."
+                        )
+                    if rec.observation.done != (rec.terminated or rec.truncated):
+                        raise ValueError(
+                            f"Snapshot trace observation done flag mismatch at step {rec.step_index}."
                         )
                     expected_prev = rec.state_hash_after
                 last = snapshot.trace[-1]
@@ -503,7 +589,7 @@ class EnvRunner:
             if self.is_done:
                 break
             results.append(self.step(act))
-        verification = self.verify()
+        verification = self._last_verification if self._last_verification is not None else self.verify()
         return results, verification
 
     def trace(self) -> EpisodeTrace:

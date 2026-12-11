@@ -69,13 +69,18 @@ def _canonicalize(value: Any) -> Any:
         entries = []
         for k, v in value.items():
             ck = _canonicalize(k)
+            cv = _canonicalize(v)
             k_sort = (
+                type(k).__module__,
                 type(k).__qualname__,
                 json.dumps(
                     ck, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
                 ),
+                json.dumps(
+                    cv, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+                ),
             )
-            entries.append((k_sort, ck, _canonicalize(v)))
+            entries.append((k_sort, ck, cv))
         entries.sort(key=lambda entry: entry[0])
         return {"__typed_dict__": [[ck, cv] for _, ck, cv in entries]}
     return {"__repr__": f"{type(value).__qualname__}:{value!s}"}
@@ -220,6 +225,17 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
             b_typed: dict[tuple[type, str], tuple[Any, Any]] = {
                 _typed_dict_key(k): (k, v) for k, v in b.items()
             }
+            if len(a_typed) != len(a) or len(b_typed) != len(b):
+                if canonical_json(a) != canonical_json(b):
+                    changes.append(
+                        FieldChange(
+                            path=path or "$",
+                            kind="modified",
+                            before=copy.deepcopy(a),
+                            after=copy.deepcopy(b),
+                        )
+                    )
+                return
             all_tkeys = sorted(
                 set(a_typed.keys()) | set(b_typed.keys()),
                 key=lambda tk: (tk[0].__qualname__, tk[1]),

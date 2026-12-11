@@ -112,7 +112,7 @@ class _StepRequest(BaseModel):
 
 class _MCPCallRequest(BaseModel):
     name: str = Field(..., min_length=1)
-    arguments: dict[str, Any] = Field(default_factory=dict)
+    arguments: dict[str, Any] | None = None
 
 
 @dataclass
@@ -165,19 +165,27 @@ def create_openenv_app(
         cl_header = request.headers.get("content-length")
         if cl_header is not None:
             try:
-                if int(cl_header) > max_payload_bytes:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
-                    )
+                cl_val = int(cl_header)
             except ValueError:
                 return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
-        body = await request.body()
-        if len(body) > max_payload_bytes:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
-            )
+            if cl_val < 0:
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+            if cl_val > max_payload_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
+                )
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > max_payload_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
+                )
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
         return await call_next(request)
 
     def _resolve_session_id(
@@ -204,7 +212,7 @@ def create_openenv_app(
         for k in expired:
             sessions.pop(k, None)
 
-    def _get_or_create_slot(sid: str) -> _SessionSlot:
+    def _get_or_create_slot(sid: str) -> tuple[_SessionSlot, bool]:
         now = time.monotonic()
         with registry_lock:
             _prune_expired_locked(now)
@@ -212,14 +220,14 @@ def create_openenv_app(
             if slot is not None:
                 slot.last_accessed = now
                 sessions.move_to_end(sid)
-                return slot
+                return slot, False
             while len(sessions) >= max_sessions:
                 sessions.popitem(last=False)
             runner = EnvRunner(plugin)
             bridge = MCPToolBridge(runner)
             slot = _SessionSlot(runner=runner, bridge=bridge, last_accessed=now)
             sessions[sid] = slot
-            return slot
+            return slot, True
 
     def _require_existing_slot(sid: str) -> _SessionSlot:
         now = time.monotonic()
@@ -264,7 +272,9 @@ def create_openenv_app(
 
     @app.delete("/sessions/{session_id}")
     def delete_session(session_id: str) -> dict[str, Any]:
+        now = time.monotonic()
         with registry_lock:
+            _prune_expired_locked(now)
             removed = sessions.pop(session_id, None)
         if removed is None:
             raise HTTPException(status_code=404, detail=f"Unknown session '{session_id}'.")
@@ -277,11 +287,21 @@ def create_openenv_app(
         session_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         sid = _resolve_session_id(x_session_id, session_id)
-        slot = _get_or_create_slot(sid)
+        min_d, max_d = spec.difficulty_range
+        if not (min_d <= req.difficulty <= max_d):
+            raise HTTPException(
+                status_code=400,
+                detail=f"difficulty={req.difficulty} out of WorldSpec range [{min_d}, {max_d}]",
+            )
+        slot, created = _get_or_create_slot(sid)
         with slot.lock:
             try:
                 obs = slot.runner.reset(req.seed, difficulty=req.difficulty)
             except (RuntimeError, ValueError, TypeError, ValidationError) as exc:
+                if created:
+                    with registry_lock:
+                        if sessions.get(sid) is slot:
+                            sessions.pop(sid, None)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             return {
                 "session_id": sid,
@@ -373,10 +393,12 @@ def create_openenv_app(
         session_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         sid = _resolve_session_id(x_session_id, session_id)
+        now = time.monotonic()
         with registry_lock:
+            _prune_expired_locked(now)
             slot = sessions.get(sid)
             if slot is not None:
-                slot.last_accessed = time.monotonic()
+                slot.last_accessed = now
                 sessions.move_to_end(sid)
         if slot is None:
             return copy.deepcopy(static_mcp_tools)

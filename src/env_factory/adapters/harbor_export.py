@@ -8,6 +8,7 @@ from pathlib import Path
 
 from env_factory.core.plugin import VerticalPlugin
 from env_factory.core.runner import EnvRunner
+from env_factory.core.state import canonical_hash
 
 _SAFE_TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
@@ -52,7 +53,7 @@ def export_harbor_bundle(
         f"seed = {int(seed)}\n"
         f"difficulty = {int(difficulty)}\n"
         f"max_steps = {int(effective_max_steps)}\n"
-        f"state_hash = {json.dumps(world.state_hash)}\n"
+        f"state_hash = {json.dumps(canonical_hash(world.initial_state))}\n"
     )
     (root / "task.toml").write_text(task_toml, encoding="utf-8")
 

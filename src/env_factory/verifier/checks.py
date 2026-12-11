@@ -259,7 +259,7 @@ class PolicyAssertion(DeterministicCheck):
 
     def evaluate(self, ctx: VerifyContext) -> CheckEvidence:
         passed, msg, details = self._evaluator(ctx)
-        merged = {"policy_id": self._policy_id, **details}
+        merged = {**details, "policy_id": self._policy_id}
         return CheckEvidence(
             check_id=self.check_id,
             category=self.category,

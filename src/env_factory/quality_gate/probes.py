@@ -120,7 +120,7 @@ class CalibratedBaselinePolicy(PolicyAgent):
             raise ValueError("Provide either step_fn or difficulty_pass_probs.")
         if difficulty_pass_probs is not None:
             for diff, p in difficulty_pass_probs.items():
-                if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+                if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not (0.0 <= p <= 1.0):
                     raise ValueError(
                         f"difficulty_pass_probs[{diff}]={p} must be finite and in [0.0, 1.0]"
                     )
