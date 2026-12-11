@@ -1,5 +1,16 @@
 from env_factory.core.plugin import EnvBackend, PluginRegistry, TaskGen, VerticalPlugin, WorldGen
 from env_factory.core.runner import EnvRunner
+from env_factory.core.sandbox import (
+    SandboxConfig,
+    SandboxCrashError,
+    SandboxIsolationInfo,
+    SandboxResourceError,
+    SandboxTimeoutError,
+    SandboxViolationError,
+    SandboxWorker,
+    SandboxedEnvRunner,
+    SandboxedVerifier,
+)
 from env_factory.core.state import (
     StateDiff,
     StateStore,
@@ -34,6 +45,15 @@ __all__ = [
     "Observation",
     "PluginRegistry",
     "PolicySpec",
+    "SandboxConfig",
+    "SandboxCrashError",
+    "SandboxIsolationInfo",
+    "SandboxResourceError",
+    "SandboxTimeoutError",
+    "SandboxViolationError",
+    "SandboxWorker",
+    "SandboxedEnvRunner",
+    "SandboxedVerifier",
     "Snapshot",
     "StateDiff",
     "StateStore",

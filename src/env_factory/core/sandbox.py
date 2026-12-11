@@ -1,0 +1,1107 @@
+"""OS-level isolated subprocess/container sandbox for untrusted plugin & verifier execution.
+
+Defense layers enforced at the operating system level (beyond AST static_audit):
+  1. Isolated subprocess in a new process group/session (hard SIGKILL of entire tree on timeout).
+  2. Strict POSIX rlimits: RLIMIT_CPU, RLIMIT_AS (memory), RLIMIT_NOFILE (FDs),
+     RLIMIT_NPROC (process/fork cap), RLIMIT_FSIZE (file size), RLIMIT_CORE (0).
+  3. Cleaned environment (zero inherited host secrets/tokens; isolated HOME/TMPDIR).
+  4. Isolated per-worker temporary working directory (0o700, removed on teardown).
+  5. Linux Landlock LSM filesystem confinement (kernel-enforced EACCES outside sandbox_dir).
+  6. Unprivileged network namespace isolation (`unshare --user --net`) when supported by kernel.
+  7. Belt-and-suspenders Python sys.addaudithook guard (protects non-Landlock platforms too).
+  8. Optional Docker container wrapper (`container_image`) for full container isolation.
+"""
+
+from __future__ import annotations
+
+import copy
+import functools
+import inspect
+import json
+import math
+import os
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import weakref
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import cloudpickle
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+import env_factory
+from env_factory.core.plugin import Verifier, VerticalPlugin
+from env_factory.core.types import (
+    Action,
+    EpisodeTrace,
+    Observation,
+    Snapshot,
+    StepRecord,
+    StepResult,
+    TaskSpec,
+    VerificationResult,
+    WorldSpec,
+)
+
+_PICKLE_LOCK = threading.Lock()
+_UNSHARE_NET_CACHE: bool | None = None
+_UNSHARE_PROBE_LOCK = threading.Lock()
+
+_RUNTIME_PREFIXES = (
+    "env_factory.core",
+    "env_factory.verifier",
+    "env_factory.plugins",
+)
+_STDLIB_AND_DEPS: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
+    {
+        "builtins",
+        "pydantic",
+        "pydantic_core",
+        "jsonschema",
+        "cloudpickle",
+        "typing_extensions",
+        "referencing",
+        "attrs",
+        "annotated_types",
+    }
+)
+
+
+class SandboxViolationError(RuntimeError):
+    """Base error raised when sandboxed execution violates an OS isolation or resource policy."""
+
+
+class SandboxTimeoutError(SandboxViolationError, TimeoutError):
+    """Raised when sandboxed execution exceeds the configured wall-clock timeout."""
+
+
+class SandboxResourceError(SandboxViolationError):
+    """Raised when sandboxed code triggers a kernel/OS resource or confinement limit."""
+
+
+class SandboxCrashError(SandboxViolationError):
+    """Raised when the sandboxed worker exits unexpectedly or is killed by a signal."""
+
+
+class SandboxConfig(BaseModel):
+    """Configuration for OS-level isolated plugin and verifier execution."""
+
+    model_config = ConfigDict(frozen=True)
+
+    timeout_s: float = Field(default=5.0, gt=0.0)
+    cpu_time_limit_s: int = Field(default=3, ge=1)
+    memory_limit_mb: int = Field(default=512, ge=128)
+    max_open_files: int = Field(default=64, ge=16)
+    max_processes: int = Field(default=0, ge=0)
+    max_file_size_mb: int = Field(default=8, ge=1)
+    enable_landlock: bool = True
+    enable_network_namespace: bool = True
+    enable_audit_hook: bool = True
+    container_image: str | None = None
+    extra_env: dict[str, str] = Field(default_factory=dict)
+    max_ipc_bytes: int = Field(default=32 * 1024 * 1024, ge=4096)
+
+    @field_validator("timeout_s", mode="before")
+    @classmethod
+    def _validate_timeout(cls, v: Any) -> Any:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+            raise ValueError("timeout_s must be a finite positive number")
+        return float(v)
+
+    @field_validator(
+        "cpu_time_limit_s",
+        "memory_limit_mb",
+        "max_open_files",
+        "max_processes",
+        "max_file_size_mb",
+        "max_ipc_bytes",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_ints(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Integer resource limits cannot be bool")
+        return v
+
+
+@dataclass(frozen=True)
+class SandboxIsolationInfo:
+    """Observed OS isolation mechanisms active inside a live SandboxWorker."""
+
+    pid: int
+    sandbox_dir: str
+    landlock_active: bool
+    landlock_abi: int
+    network_namespace_active: bool
+    container_active: bool
+    audit_hook_active: bool
+    rlimits: dict[str, list[int]]
+
+
+def _probe_unshare_network_namespace() -> bool:
+    global _UNSHARE_NET_CACHE
+    with _UNSHARE_PROBE_LOCK:
+        if _UNSHARE_NET_CACHE is not None:
+            return _UNSHARE_NET_CACHE
+        if sys.platform != "linux" or shutil.which("unshare") is None:
+            _UNSHARE_NET_CACHE = False
+            return False
+        try:
+            proc = subprocess.run(
+                ["unshare", "--user", "--net", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            _UNSHARE_NET_CACHE = proc.returncode == 0
+        except Exception:
+            _UNSHARE_NET_CACHE = False
+        return _UNSHARE_NET_CACHE
+
+
+def _is_runtime_module(mod_name: str) -> bool:
+    if not mod_name or mod_name == "__main__":
+        return False
+    if mod_name == "env_factory":
+        return True
+    if any(mod_name == p or mod_name.startswith(f"{p}.") for p in _RUNTIME_PREFIXES):
+        return True
+    root = mod_name.split(".")[0]
+    return root.startswith("_") or root in _STDLIB_AND_DEPS
+
+
+def _discover_user_modules(obj: Any) -> list[types.ModuleType]:
+    visited: set[int] = set()
+    found: set[str] = set()
+
+    def _rec(mod_name: str | None) -> None:
+        if mod_name and not _is_runtime_module(mod_name) and mod_name in sys.modules:
+            found.add(mod_name)
+
+    def _walk(item: Any, depth: int = 0) -> None:
+        if depth > 32 or item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
+            return
+        oid = id(item)
+        if oid in visited:
+            return
+        visited.add(oid)
+
+        if inspect.ismodule(item):
+            _rec(getattr(item, "__name__", None))
+            return
+        if isinstance(item, functools.partial):
+            _walk(item.func, depth + 1)
+            for a in item.args:
+                _walk(a, depth + 1)
+            for v in (item.keywords or {}).values():
+                _walk(v, depth + 1)
+            return
+        if isinstance(item, (list, tuple, set, frozenset)):
+            for e in item:
+                _walk(e, depth + 1)
+            return
+        if isinstance(item, dict):
+            for v in item.values():
+                _walk(v, depth + 1)
+            return
+        if inspect.isclass(item):
+            mod = getattr(item, "__module__", None)
+            _rec(mod)
+            if mod and _is_runtime_module(mod):
+                return
+            for b in item.__mro__[1:]:
+                if b is not object:
+                    _walk(b, depth + 1)
+            for m in item.__dict__.values():
+                if isinstance(m, (staticmethod, classmethod)):
+                    _walk(m.__func__, depth + 1)
+                elif isinstance(m, property):
+                    _walk(m.fget, depth + 1)
+                elif inspect.isfunction(m) or inspect.isclass(m) or inspect.ismodule(m):
+                    _walk(m, depth + 1)
+            return
+        if inspect.isfunction(item) or inspect.ismethod(item):
+            target = item.__func__ if inspect.ismethod(item) else item
+            mod = getattr(target, "__module__", None)
+            _rec(mod)
+            if mod and _is_runtime_module(mod):
+                return
+            if target.__closure__:
+                for cell in target.__closure__:
+                    try:
+                        _walk(cell.cell_contents, depth + 1)
+                    except ValueError:
+                        continue
+            if target.__defaults__:
+                for d in target.__defaults__:
+                    _walk(d, depth + 1)
+            if target.__kwdefaults__:
+                for d in target.__kwdefaults__.values():
+                    _walk(d, depth + 1)
+            fn_globals = getattr(target, "__globals__", {})
+            code_obj = getattr(target, "__code__", None)
+            if code_obj is not None and fn_globals:
+                for gname in code_obj.co_names:
+                    if gname in fn_globals:
+                        _walk(fn_globals[gname], depth + 1)
+            return
+        if inspect.isbuiltin(item) or inspect.isroutine(item):
+            return
+        cls = item.__class__
+        _walk(cls, depth + 1)
+        try:
+            inst_dict = vars(item)
+        except TypeError:
+            inst_dict = {}
+        for v in inst_dict.values():
+            _walk(v, depth + 1)
+
+    _walk(obj)
+    return [
+        sys.modules[n]
+        for n in sorted(found)
+        if isinstance(sys.modules.get(n), types.ModuleType)
+    ]
+
+
+def _dumps_by_value(obj: Any) -> bytes:
+    user_mods = _discover_user_modules(obj)
+    with _PICKLE_LOCK:
+        added: list[types.ModuleType] = []
+        try:
+            list_fn = getattr(cloudpickle, "list_registry_pickle_by_value", None)
+            already = set(list_fn()) if callable(list_fn) else set()
+            for mod in user_mods:
+                if mod.__name__ not in already:
+                    cloudpickle.register_pickle_by_value(mod)
+                    added.append(mod)
+            return cloudpickle.dumps(obj)
+        finally:
+            for mod in reversed(added):
+                try:
+                    cloudpickle.unregister_pickle_by_value(mod)
+                except Exception:
+                    pass
+
+
+def _build_clean_pythonpath() -> str:
+    """Compute minimal PYTHONPATH containing only env_factory and its site-packages."""
+    pkg_parent = str(Path(env_factory.__file__).resolve().parent.parent)
+    candidates: list[str] = [pkg_parent]
+    for entry in sys.path:
+        if not entry:
+            continue
+        p = Path(entry)
+        if "site-packages" in p.parts or "dist-packages" in p.parts:
+            candidates.append(str(p.resolve()))
+    return os.pathsep.join(dict.fromkeys(candidates))
+
+
+_SANDBOX_WORKER_SCRIPT = r"""
+import collections
+import copy
+import ctypes
+import dataclasses
+import errno
+import functools
+import hashlib
+import itertools
+import json
+import linecache
+import math
+import os
+import re
+import resource
+import struct
+import sys
+import traceback
+
+# Isolate binary IPC stdout from any print() calls inside untrusted plugins.
+_ipc_out_fd = os.dup(1)
+os.dup2(2, 1)
+_ipc_in_fd = 0
+
+import cloudpickle
+import jsonschema
+import pydantic
+import env_factory.core.runner
+import env_factory.core.state
+import env_factory.core.types
+import env_factory.verifier.base
+import env_factory.verifier.checks
+
+
+def _read_exact(fd: int, count: int) -> bytes | None:
+    chunks = []
+    got = 0
+    while got < count:
+        chunk = os.read(fd, count - got)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise BrokenPipeError("IPC pipe closed")
+        written += n
+
+
+def _apply_landlock(sandbox_dir: str) -> tuple[bool, int]:
+    if sys.platform != "linux":
+        return False, 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        return False, 0
+
+    SYS_landlock_create_ruleset = 444
+    SYS_landlock_add_rule = 445
+    SYS_landlock_restrict_self = 446
+    LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+    LANDLOCK_RULE_PATH_BENEATH = 1
+    PR_SET_NO_NEW_PRIVS = 38
+
+    abi = libc.syscall(SYS_landlock_create_ruleset, None, 0, LANDLOCK_CREATE_RULESET_VERSION)
+    if abi <= 0:
+        return False, 0
+
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        return False, 0
+
+    class LandlockRulesetAttr(ctypes.Structure):
+        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class LandlockPathBeneathAttr(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [
+            ("allowed_access", ctypes.c_uint64),
+            ("parent_fd", ctypes.c_int32),
+        ]
+
+    # ABI v1: bits 0..12; ABI v2 adds REFER (bit 13); ABI v3+ adds TRUNCATE (bit 14).
+    handled = (1 << 13) - 1
+    if abi >= 2:
+        handled |= (1 << 13)
+    if abi >= 3:
+        handled |= (1 << 14)
+
+    attr = LandlockRulesetAttr(handled_access_fs=handled)
+    ruleset_fd = libc.syscall(SYS_landlock_create_ruleset, ctypes.byref(attr), ctypes.sizeof(attr), 0)
+    if ruleset_fd < 0:
+        return False, 0
+
+    try:
+        dir_fd = os.open(sandbox_dir, os.O_PATH | os.O_CLOEXEC)
+        try:
+            rule = LandlockPathBeneathAttr(allowed_access=handled, parent_fd=dir_fd)
+            rc = libc.syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(rule), 0)
+            if rc != 0:
+                return False, 0
+        finally:
+            os.close(dir_fd)
+
+        rc = libc.syscall(SYS_landlock_restrict_self, ruleset_fd, 0)
+        if rc != 0:
+            return False, 0
+    finally:
+        os.close(ruleset_fd)
+
+    return True, int(abi)
+
+
+def _set_clamped_rlimit(res_id: int, soft: int, hard: int) -> list[int] | None:
+    try:
+        cur_soft, cur_hard = resource.getrlimit(res_id)
+        if cur_hard != resource.RLIM_INFINITY:
+            hard = min(hard, cur_hard)
+            soft = min(soft, hard)
+        resource.setrlimit(res_id, (soft, hard))
+        new_soft, new_hard = resource.getrlimit(res_id)
+        return [int(new_soft), int(new_hard)]
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def _install_audit_hook(sandbox_dir: str) -> bool:
+    sandbox_real = os.path.realpath(sandbox_dir)
+    sandbox_prefix = sandbox_real if sandbox_real.endswith(os.sep) else sandbox_real + os.sep
+
+    _BLOCKED_EXEC_EVENTS = frozenset({
+        "subprocess.Popen",
+        "os.system",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+        "os.exec",
+        "os.spawn",
+        "socket.connect",
+        "socket.bind",
+        "socket.sendto",
+        "socket.sendmsg",
+    })
+    _PATH_EVENTS = frozenset({
+        "open",
+        "os.listdir",
+        "os.scandir",
+        "os.mkdir",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.rename",
+        "os.replace",
+        "os.chmod",
+        "os.chown",
+        "os.truncate",
+        "os.symlink",
+        "os.link",
+        "pathlib.Path.glob",
+        "pathlib.Path.rglob",
+    })
+
+    def _is_within_sandbox(p: object) -> bool:
+        if isinstance(p, int):
+            return True
+        if isinstance(p, bytes):
+            try:
+                p = os.fsdecode(p)
+            except Exception:
+                return False
+        if not isinstance(p, str):
+            try:
+                p = os.fspath(p)
+            except Exception:
+                return False
+        if not p:
+            return False
+        abs_p = os.path.abspath(p) if not os.path.isabs(p) else p
+        norm_p = os.path.normpath(abs_p)
+        if norm_p == sandbox_real or norm_p.startswith(sandbox_prefix):
+            return True
+        try:
+            real_p = os.path.realpath(abs_p)
+            return real_p == sandbox_real or real_p.startswith(sandbox_prefix)
+        except Exception:
+            return False
+
+    def _hook(event: str, args: tuple) -> None:
+        if event in _BLOCKED_EXEC_EVENTS:
+            raise PermissionError(f"Sandbox audit policy blocked '{event}'")
+        if event in _PATH_EVENTS and args:
+            target = args[0]
+            if not _is_within_sandbox(target):
+                raise PermissionError(f"Sandbox audit policy blocked '{event}' outside sandbox_dir: {target!r}")
+            if event in ("os.rename", "os.replace", "os.symlink", "os.link") and len(args) >= 2:
+                if not _is_within_sandbox(args[1]):
+                    raise PermissionError(f"Sandbox audit policy blocked '{event}' destination outside sandbox_dir: {args[1]!r}")
+
+    sys.addaudithook(_hook)
+    return True
+
+
+# Step 1: Read configuration JSON frame from parent.
+cfg_hdr = _read_exact(_ipc_in_fd, 4)
+if cfg_hdr is None:
+    raise SystemExit(1)
+(cfg_len,) = struct.unpack(">I", cfg_hdr)
+cfg_raw = _read_exact(_ipc_in_fd, cfg_len)
+if cfg_raw is None:
+    raise SystemExit(1)
+cfg = json.loads(cfg_raw.decode("utf-8"))
+
+sandbox_dir = cfg["sandbox_dir"]
+os.chdir(sandbox_dir)
+max_ipc_bytes = int(cfg["max_ipc_bytes"])
+
+# Step 2: Activate Linux Landlock LSM filesystem confinement BEFORE any untrusted code runs.
+landlock_active = False
+landlock_abi = 0
+if cfg.get("enable_landlock", True):
+    landlock_active, landlock_abi = _apply_landlock(sandbox_dir)
+
+# Step 3: Apply strict POSIX rlimits.
+active_rlimits = {}
+r = _set_clamped_rlimit(resource.RLIMIT_CORE, 0, 0)
+if r is not None:
+    active_rlimits["RLIMIT_CORE"] = r
+
+fsize_bytes = int(cfg["max_file_size_mb"]) * 1024 * 1024
+r = _set_clamped_rlimit(resource.RLIMIT_FSIZE, fsize_bytes, fsize_bytes)
+if r is not None:
+    active_rlimits["RLIMIT_FSIZE"] = r
+
+nofile = int(cfg["max_open_files"])
+r = _set_clamped_rlimit(resource.RLIMIT_NOFILE, nofile, nofile)
+if r is not None:
+    active_rlimits["RLIMIT_NOFILE"] = r
+
+cpu_s = int(cfg["cpu_time_limit_s"])
+r = _set_clamped_rlimit(resource.RLIMIT_CPU, cpu_s, cpu_s)
+if r is not None:
+    active_rlimits["RLIMIT_CPU"] = r
+
+if hasattr(resource, "RLIMIT_AS"):
+    mem_bytes = int(cfg["memory_limit_mb"]) * 1024 * 1024
+    r = _set_clamped_rlimit(resource.RLIMIT_AS, mem_bytes, mem_bytes)
+    if r is not None:
+        active_rlimits["RLIMIT_AS"] = r
+
+if hasattr(resource, "RLIMIT_NPROC"):
+    nproc = int(cfg["max_processes"])
+    r = _set_clamped_rlimit(resource.RLIMIT_NPROC, nproc, nproc)
+    if r is not None:
+        active_rlimits["RLIMIT_NPROC"] = r
+
+# Step 4: Install belt-and-suspenders Python audit hook.
+audit_hook_active = False
+if cfg.get("enable_audit_hook", True):
+    audit_hook_active = _install_audit_hook(sandbox_dir)
+
+# Step 5: Signal readiness and active isolation telemetry.
+ready_payload = json.dumps({
+    "landlock_active": landlock_active,
+    "landlock_abi": landlock_abi,
+    "audit_hook_active": audit_hook_active,
+    "rlimits": active_rlimits,
+}).encode("utf-8")
+_write_all(_ipc_out_fd, b"RDY!" + struct.pack(">I", len(ready_payload)) + ready_payload)
+
+# Step 6: Persistent isolated RPC loop.
+_runner = None
+while True:
+    hdr = _read_exact(_ipc_in_fd, 4)
+    if hdr is None:
+        break
+    (length,) = struct.unpack(">I", hdr)
+    if length > max_ipc_bytes:
+        err_out = cloudpickle.dumps(("err", "SandboxResourceError", 0, f"IPC request exceeds limit ({length} > {max_ipc_bytes})"))
+        _write_all(_ipc_out_fd, struct.pack(">I", len(err_out)) + err_out)
+        break
+    payload = _read_exact(_ipc_in_fd, length)
+    if payload is None:
+        break
+    try:
+        cmd, body = cloudpickle.loads(payload)
+        if cmd == "call":
+            fn, args, kwargs = body
+            res = fn(*args, **kwargs)
+        elif cmd == "runner_init":
+            (plugin,) = body
+            _runner = env_factory.core.runner.EnvRunner(plugin)
+            res = _runner.world_spec
+        elif cmd == "runner_op":
+            method_name, args, kwargs = body
+            if _runner is None:
+                raise RuntimeError("SandboxedEnvRunner worker not initialized")
+            if method_name == "__get_state__":
+                res = _runner.state
+            elif method_name == "__get_task__":
+                res = _runner.current_task
+            elif method_name == "__get_world__":
+                res = _runner.current_world
+            elif method_name == "__is_done__":
+                res = _runner.is_done
+            else:
+                res = getattr(_runner, method_name)(*args, **kwargs)
+        else:
+            raise ValueError(f"Unknown sandbox command: {cmd!r}")
+        out = cloudpickle.dumps(("ok", res))
+        if len(out) > max_ipc_bytes:
+            out = cloudpickle.dumps(("err", "SandboxResourceError", 0, f"IPC response exceeds limit ({len(out)} > {max_ipc_bytes})"))
+    except MemoryError as exc:
+        out = cloudpickle.dumps(("err", "MemoryError", errno.ENOMEM, str(exc) or "Memory limit exceeded"))
+    except OSError as exc:
+        out = cloudpickle.dumps(("err", type(exc).__name__, int(exc.errno or 0), str(exc)))
+    except BaseException as exc:
+        out = cloudpickle.dumps(("err", type(exc).__name__, 0, str(exc)))
+    _write_all(_ipc_out_fd, struct.pack(">I", len(out)) + out)
+"""
+
+
+def _read_exact_fd_with_deadline(
+    fd: int,
+    count: int,
+    deadline: float,
+    timeout_s: float,
+) -> bytes:
+    chunks: list[bytes] = []
+    got = 0
+    while got < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SandboxTimeoutError(f"Sandboxed execution timed out after {timeout_s}s.")
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise SandboxTimeoutError(f"Sandboxed execution timed out after {timeout_s}s.")
+        try:
+            chunk = os.read(fd, count - got)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            raise EOFError("Sandbox worker closed IPC stream unexpectedly.")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _write_all_fd_with_deadline(
+    fd: int,
+    data: bytes,
+    deadline: float,
+    timeout_s: float,
+) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SandboxTimeoutError(f"Sandboxed IPC write timed out after {timeout_s}s.")
+        _, ready, _ = select.select([], [fd], [], remaining)
+        if not ready:
+            raise SandboxTimeoutError(f"Sandboxed IPC write timed out after {timeout_s}s.")
+        try:
+            n = os.write(fd, view[written:])
+        except BlockingIOError:
+            continue
+        if n <= 0:
+            raise BrokenPipeError("Sandbox worker stdin closed.")
+        written += n
+
+
+_RESOURCE_ERRNOS = frozenset({1, 11, 12, 13, 24, 27, 101, 113})  # EPERM, EAGAIN, ENOMEM, EACCES, EMFILE, EFBIG, ENETUNREACH, EHOSTUNREACH
+_RESOURCE_EXC_NAMES = frozenset({
+    "MemoryError",
+    "PermissionError",
+    "BlockingIOError",
+    "SandboxResourceError",
+})
+
+
+def _reap_and_cleanup(
+    proc: subprocess.Popen[bytes] | None,
+    sandbox_dir: str | None,
+) -> None:
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+    if sandbox_dir:
+        shutil.rmtree(sandbox_dir, ignore_errors=True)
+
+
+class SandboxWorker:
+    """OS-isolated subprocess (or container) worker enforcing rlimits, Landlock, netns, and timeouts."""
+
+    def __init__(self, config: SandboxConfig | None = None) -> None:
+        self._config = config or SandboxConfig()
+        self._lock = threading.RLock()
+        self._closed = False
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._sandbox_dir: str = tempfile.mkdtemp(prefix="env_factory_sbx_")
+        os.chmod(self._sandbox_dir, 0o700)
+        self._finalizer: weakref.finalize | None = None
+        self._isolation_info: SandboxIsolationInfo | None = None
+        self._start()
+
+    @property
+    def config(self) -> SandboxConfig:
+        return self._config
+
+    @property
+    def isolation_info(self) -> SandboxIsolationInfo:
+        if self._isolation_info is None:
+            raise RuntimeError("SandboxWorker is not running.")
+        return self._isolation_info
+
+    @property
+    def is_alive(self) -> bool:
+        return (not self._closed) and (self._proc is not None) and (self._proc.poll() is None)
+
+    def _start(self) -> None:
+        cfg = self._config
+        container_active = False
+        netns_active = False
+        worker_sandbox_dir = self._sandbox_dir
+
+        if cfg.container_image:
+            container_active = True
+            worker_sandbox_dir = "/tmp/sbx"
+            pkg_parent = str(Path(env_factory.__file__).resolve().parent.parent)
+            cmd = [
+                "docker",
+                "run",
+                "-i",
+                "--rm",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                f"--memory={cfg.memory_limit_mb}m",
+                f"--pids-limit={max(16, cfg.max_processes + 16)}",
+                f"--tmpfs=/tmp:rw,noexec,nosuid,size={max(16, cfg.max_file_size_mb * 2)}m",
+                "-v",
+                f"{pkg_parent}:/opt/env_factory_src:ro",
+                "-e",
+                "PYTHONPATH=/opt/env_factory_src",
+                "-e",
+                "HOME=/tmp/sbx",
+                "-e",
+                "TMPDIR=/tmp/sbx",
+                "-e",
+                "PYTHONNOUSERSITE=1",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "PYTHONHASHSEED=0",
+                cfg.container_image,
+                "python3",
+                "-c",
+                f"import os; os.makedirs('/tmp/sbx', exist_ok=True); exec({repr(_SANDBOX_WORKER_SCRIPT)})",
+            ]
+            env: dict[str, str] | None = None
+        else:
+            py_cmd = [sys.executable, "-c", _SANDBOX_WORKER_SCRIPT]
+            if cfg.enable_network_namespace and _probe_unshare_network_namespace():
+                cmd = ["unshare", "--user", "--net", *py_cmd]
+                netns_active = True
+            else:
+                cmd = py_cmd
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": self._sandbox_dir,
+                "TMPDIR": self._sandbox_dir,
+                "TEMP": self._sandbox_dir,
+                "TMP": self._sandbox_dir,
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONHASHSEED": "0",
+                "PYTHONPATH": _build_clean_pythonpath(),
+                **cfg.extra_env,
+            }
+
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=self._sandbox_dir,
+                bufsize=0,
+                close_fds=True,
+                start_new_session=(os.name == "posix"),
+                env=env,
+            )
+            self._finalizer = weakref.finalize(self, _reap_and_cleanup, self._proc, self._sandbox_dir)
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            if hasattr(os, "set_blocking"):
+                os.set_blocking(self._proc.stdin.fileno(), False)
+                os.set_blocking(self._proc.stdout.fileno(), False)
+
+            boot_timeout = max(15.0, cfg.timeout_s)
+            boot_deadline = time.monotonic() + boot_timeout
+            init_cfg = json.dumps(
+                {
+                    "sandbox_dir": worker_sandbox_dir,
+                    "cpu_time_limit_s": cfg.cpu_time_limit_s,
+                    "memory_limit_mb": cfg.memory_limit_mb,
+                    "max_open_files": cfg.max_open_files,
+                    "max_processes": cfg.max_processes,
+                    "max_file_size_mb": cfg.max_file_size_mb,
+                    "enable_landlock": cfg.enable_landlock and (not container_active),
+                    "enable_audit_hook": cfg.enable_audit_hook,
+                    "max_ipc_bytes": cfg.max_ipc_bytes,
+                }
+            ).encode("utf-8")
+            _write_all_fd_with_deadline(
+                self._proc.stdin.fileno(),
+                struct.pack(">I", len(init_cfg)) + init_cfg,
+                boot_deadline,
+                boot_timeout,
+            )
+            rdy = _read_exact_fd_with_deadline(
+                self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
+            )
+            if rdy != b"RDY!":
+                raise SandboxCrashError("Sandbox worker failed readiness handshake.")
+            hdr = _read_exact_fd_with_deadline(
+                self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
+            )
+            (meta_len,) = struct.unpack(">I", hdr)
+            meta_raw = _read_exact_fd_with_deadline(
+                self._proc.stdout.fileno(), meta_len, boot_deadline, boot_timeout
+            )
+            meta = json.loads(meta_raw.decode("utf-8"))
+            self._isolation_info = SandboxIsolationInfo(
+                pid=self._proc.pid,
+                sandbox_dir=self._sandbox_dir,
+                landlock_active=bool(meta.get("landlock_active", False)),
+                landlock_abi=int(meta.get("landlock_abi", 0)),
+                network_namespace_active=netns_active,
+                container_active=container_active,
+                audit_hook_active=bool(meta.get("audit_hook_active", False)),
+                rlimits=dict(meta.get("rlimits", {})),
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _rpc(self, cmd: str, body: Any, *, timeout_s: float | None = None) -> Any:
+        eff_timeout = self._config.timeout_s if timeout_s is None else float(timeout_s)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise ValueError("timeout_s must be a finite positive float")
+
+        with self._lock:
+            if self._closed or self._proc is None:
+                raise SandboxCrashError("SandboxWorker is closed.")
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            payload = _dumps_by_value((cmd, body))
+            if len(payload) > self._config.max_ipc_bytes:
+                raise SandboxResourceError(
+                    f"Serialized IPC payload exceeds limit ({len(payload)} > {self._config.max_ipc_bytes})"
+                )
+
+            deadline = time.monotonic() + eff_timeout
+            in_fd = self._proc.stdin.fileno()
+            out_fd = self._proc.stdout.fileno()
+            try:
+                _write_all_fd_with_deadline(
+                    in_fd, struct.pack(">I", len(payload)) + payload, deadline, eff_timeout
+                )
+                hdr = _read_exact_fd_with_deadline(out_fd, 4, deadline, eff_timeout)
+                (resp_len,) = struct.unpack(">I", hdr)
+                if resp_len > self._config.max_ipc_bytes:
+                    self.close()
+                    raise SandboxResourceError(
+                        f"Sandbox worker response exceeded IPC limit ({resp_len} > {self._config.max_ipc_bytes})"
+                    )
+                raw_resp = _read_exact_fd_with_deadline(out_fd, resp_len, deadline, eff_timeout)
+            except SandboxTimeoutError:
+                self.close()
+                raise
+            except (EOFError, BrokenPipeError, OSError) as exc:
+                rc = self._proc.poll()
+                if rc is None:
+                    try:
+                        rc = self._proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                self.close()
+                if rc is not None and rc < 0:
+                    sig_num = -rc
+                    if sig_num in (signal.SIGXCPU, signal.SIGKILL, signal.SIGXFSZ):
+                        raise SandboxResourceError(
+                            f"Sandbox worker terminated by OS resource limit signal {sig_num}."
+                        ) from exc
+                    raise SandboxCrashError(
+                        f"Sandbox worker killed by signal {sig_num}."
+                    ) from exc
+                raise SandboxCrashError(
+                    f"Sandbox worker exited unexpectedly (returncode={rc})."
+                ) from exc
+
+            decoded = cloudpickle.loads(raw_resp)
+            if decoded[0] == "ok":
+                return decoded[1]
+
+            _, exc_name, exc_errno, exc_msg = decoded
+            if exc_name in _RESOURCE_EXC_NAMES or exc_errno in _RESOURCE_ERRNOS:
+                raise SandboxResourceError(f"{exc_name}: {exc_msg}")
+            if exc_name == "ValueError":
+                raise ValueError(exc_msg)
+            if exc_name == "TypeError":
+                raise TypeError(exc_msg)
+            if exc_name == "KeyError":
+                raise KeyError(exc_msg)
+            raise RuntimeError(f"Sandboxed {exc_name}: {exc_msg}")
+
+    def run_callable(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout_s: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute an arbitrary callable inside this OS-isolated sandbox worker."""
+        return self._rpc("call", (fn, args, kwargs), timeout_s=timeout_s)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+            if self._finalizer is not None:
+                self._finalizer.detach()
+                self._finalizer = None
+            _reap_and_cleanup(proc, self._sandbox_dir)
+
+    def __enter__(self) -> SandboxWorker:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class SandboxedEnvRunner:
+    """Drop-in OS-sandboxed wrapper around EnvRunner executing untrusted plugins out-of-process."""
+
+    def __init__(
+        self,
+        plugin: VerticalPlugin,
+        *,
+        config: SandboxConfig | None = None,
+    ) -> None:
+        self._plugin = plugin
+        self._config = config or SandboxConfig()
+        self._worker = SandboxWorker(self._config)
+        try:
+            self._world_spec: WorldSpec = self._worker._rpc("runner_init", (plugin,))
+        except BaseException:
+            self._worker.close()
+            raise
+
+    @property
+    def world_spec(self) -> WorldSpec:
+        return self._world_spec
+
+    @property
+    def isolation_info(self) -> SandboxIsolationInfo:
+        return self._worker.isolation_info
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return self._worker._rpc("runner_op", ("__get_state__", (), {}))
+
+    @property
+    def current_task(self) -> TaskSpec:
+        return self._worker._rpc("runner_op", ("__get_task__", (), {}))
+
+    @property
+    def is_done(self) -> bool:
+        return bool(self._worker._rpc("runner_op", ("__is_done__", (), {})))
+
+    def reset(self, seed: int = 0, *, difficulty: int = 1) -> Observation:
+        return self._worker._rpc("runner_op", ("reset", (seed,), {"difficulty": difficulty}))
+
+    def step(self, action: Action | dict[str, Any], *, timeout_s: float | None = None) -> StepResult:
+        return self._worker._rpc("runner_op", ("step", (action,), {}), timeout_s=timeout_s)
+
+    def verify(self, *, timeout_s: float | None = None) -> VerificationResult:
+        return self._worker._rpc("runner_op", ("verify", (), {}), timeout_s=timeout_s)
+
+    def snapshot(self) -> Snapshot:
+        return self._worker._rpc("runner_op", ("snapshot", (), {}))
+
+    def restore(self, snapshot: Snapshot) -> Observation:
+        return self._worker._rpc("runner_op", ("restore", (snapshot,), {}))
+
+    def replay(
+        self,
+        actions: Iterable[Action | dict[str, Any]],
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[list[StepResult], VerificationResult]:
+        return self._worker._rpc("runner_op", ("replay", (list(actions),), {}), timeout_s=timeout_s)
+
+    def trace(self) -> EpisodeTrace:
+        return self._worker._rpc("runner_op", ("trace", (), {}))
+
+    def close(self) -> None:
+        self._worker.close()
+
+    def __enter__(self) -> SandboxedEnvRunner:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class SandboxedVerifier(Verifier):
+    """Execute any Verifier inside a fresh OS-sandboxed subprocess worker."""
+
+    def __init__(
+        self,
+        verifier: Verifier,
+        *,
+        config: SandboxConfig | None = None,
+    ) -> None:
+        self._verifier = verifier
+        self._config = config or SandboxConfig()
+
+    @property
+    def is_deterministic(self) -> bool:
+        return self._verifier.is_deterministic
+
+    def verify(
+        self,
+        *,
+        initial_state: dict[str, Any],
+        final_state: dict[str, Any],
+        trace: tuple[StepRecord, ...],
+        task: TaskSpec,
+        world_spec: WorldSpec,
+    ) -> VerificationResult:
+        verifier = self._verifier
+        init_copy = copy.deepcopy(initial_state)
+        final_copy = copy.deepcopy(final_state)
+
+        def _invoke(v: Verifier, init_s: dict[str, Any], fin_s: dict[str, Any], tr: tuple[StepRecord, ...], t: TaskSpec, ws: WorldSpec) -> VerificationResult:
+            return v.verify(
+                initial_state=init_s,
+                final_state=fin_s,
+                trace=tr,
+                task=t,
+                world_spec=ws,
+            )
+
+        with SandboxWorker(self._config) as worker:
+            result = worker.run_callable(_invoke, verifier, init_copy, final_copy, trace, task, world_spec)
+        if not isinstance(result, VerificationResult):
+            raise RuntimeError(
+                f"SandboxedVerifier expected VerificationResult, got {type(result).__name__}"
+            )
+        return result
