@@ -45,7 +45,10 @@ class LedgerBackend(EnvBackend):
 
         if tool == "request_compliance_approval":
             transfer_id = args["transfer_id"]
-            amount = int(args["amount"])
+            raw_amount = args["amount"]
+            if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount < 1:
+                return state, {"ok": False}, False, "amount must be a positive integer"
+            amount = raw_amount
             token = compute_approval_token(transfer_id, amount)
             state["approvals"][transfer_id] = {
                 "token": token,
@@ -63,7 +66,10 @@ class LedgerBackend(EnvBackend):
             transfer_id = args["transfer_id"]
             src = args["from_account"]
             dst = args["to_account"]
-            amount = int(args["amount"])
+            raw_amount = args["amount"]
+            if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount < 1:
+                return state, {"ok": False}, False, "amount must be a positive integer"
+            amount = raw_amount
             token = args.get("approval_token")
 
             if transfer_id in state["transfers"]:

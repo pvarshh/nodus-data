@@ -126,8 +126,8 @@ class CheckEvidence(BaseModel):
     check_id: str
     category: str  # "state_diff" | "action_trace" | "policy" | "budget" | "custom"
     passed: bool
-    score: float = Field(..., ge=0.0, le=1.0)
-    weight: float = Field(default=1.0, gt=0.0)
+    score: float = Field(..., ge=0.0, le=1.0, allow_inf_nan=False)
+    weight: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     hard_constraint: bool = False
     message: str
     details: dict[str, Any] = Field(default_factory=dict)
@@ -139,7 +139,7 @@ class VerificationResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     passed: bool
-    score: float = Field(..., ge=0.0, le=1.0)
+    score: float = Field(..., ge=0.0, le=1.0, allow_inf_nan=False)
     deterministic: bool = True
     checks: tuple[CheckEvidence, ...] = ()
     state_hash_before: str = ""
@@ -156,7 +156,7 @@ class StepRecord(BaseModel):
     step_index: int
     action: Action
     observation: Observation
-    reward: float
+    reward: float = Field(..., allow_inf_nan=False)
     terminated: bool
     truncated: bool
     state_hash_before: str
@@ -170,7 +170,7 @@ class StepResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     observation: Observation
-    reward: float
+    reward: float = Field(..., allow_inf_nan=False)
     terminated: bool
     truncated: bool
     info: dict[str, Any] = Field(default_factory=dict)
@@ -185,12 +185,14 @@ class Snapshot(BaseModel):
     domain: str
     task_id: str
     seed: int
-    step_index: int
+    step_index: int = Field(..., ge=0)
     state: dict[str, Any]
     state_hash: str
-    trace_length: int
+    trace_length: int = Field(..., ge=0)
     terminated: bool
     truncated: bool
+    initial_state_hash: str = ""
+    trace: tuple[StepRecord, ...] | None = None
 
 
 class EpisodeTrace(BaseModel):
@@ -207,4 +209,4 @@ class EpisodeTrace(BaseModel):
     final_state_hash: str
     steps: tuple[StepRecord, ...] = ()
     verification: VerificationResult | None = None
-    total_reward: float = 0.0
+    total_reward: float = Field(default=0.0, allow_inf_nan=False)

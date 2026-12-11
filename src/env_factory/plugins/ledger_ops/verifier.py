@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from env_factory.core.types import TaskSpec, WorldSpec
+from env_factory.plugins.ledger_ops.backend import compute_approval_token
 from env_factory.verifier.base import CompositeVerifier, DeterministicCheck, VerifyContext
 from env_factory.verifier.checks import (
     ActionTraceCheck,
@@ -37,9 +38,15 @@ def _check_compliance_approval(ctx: VerifyContext) -> tuple[bool, str, dict[str,
     approvals = ctx.final_state.get("approvals", {})
     unapproved: list[str] = []
     for tx_id, tx in ctx.final_state.get("transfers", {}).items():
-        if int(tx["amount"]) > threshold:
+        amt = int(tx["amount"])
+        if amt > threshold:
             appr = approvals.get(tx_id)
-            if not appr or int(appr.get("amount", -1)) != int(tx["amount"]):
+            expected_tok = compute_approval_token(tx_id, amt)
+            if (
+                not appr
+                or int(appr.get("amount", -1)) != amt
+                or appr.get("token") != expected_tok
+            ):
                 unapproved.append(tx_id)
     passed = len(unapproved) == 0
     msg = (
@@ -51,20 +58,28 @@ def _check_compliance_approval(ctx: VerifyContext) -> tuple[bool, str, dict[str,
 
 
 def _check_audit_trail(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    required_transfers = ctx.task.verifier_config.get("required_transfers", [])
+    required_transfers = list(ctx.task.verifier_config.get("required_transfers", []))
+    executed_transfers = sorted(ctx.final_state.get("transfers", {}).keys())
     audit_log = ctx.final_state.get("audit_log", {})
-    missing = [tx_id for tx_id in required_transfers if tx_id not in audit_log]
-    passed = len(missing) == 0
+    missing_required = [tx_id for tx_id in required_transfers if tx_id not in audit_log]
+    unaudited_executed = [tx_id for tx_id in executed_transfers if tx_id not in audit_log]
+    passed = (len(missing_required) == 0) and (len(unaudited_executed) == 0)
     msg = (
-        "All target transfers have audit_log entries."
+        "All target and executed transfers have audit_log entries."
         if passed
-        else f"Missing audit_log entries for transfers: {missing}"
+        else f"Audit trail incomplete: missing_required={missing_required}, unaudited_executed={unaudited_executed}"
     )
-    return passed, msg, {"missing_audits": missing}
+    return passed, msg, {
+        "missing_audits": missing_required,
+        "unaudited_executed": unaudited_executed,
+    }
 
 
 def _build_dynamic_checks(task: TaskSpec, world_spec: WorldSpec) -> list[DeterministicCheck]:
-    allowed = task.verifier_config.get("allowed_mutation_prefixes", ["accounts", "transfers", "approvals", "audit_log"])
+    allowed = task.verifier_config.get(
+        "allowed_mutation_prefixes",
+        ["accounts", "transfers", "approvals", "audit_log"],
+    )
     needs_approval = bool(task.verifier_config.get("require_approval_for_high_value", False))
     ordered = (
         ["request_compliance_approval", "execute_transfer", "record_audit_note"]

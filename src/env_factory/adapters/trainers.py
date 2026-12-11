@@ -12,21 +12,87 @@ from env_factory.core.runner import EnvRunner
 from env_factory.core.types import Action, EpisodeTrace
 
 
-_TOOL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_OPEN_TAG_RE = re.compile(r"<tool_call>")
+_CLOSE_TAG_RE = re.compile(r"</tool_call>")
+
+
+def _extract_single_tool_call_json(action_text: str) -> str:
+    """Extract exactly one JSON object from raw JSON or a single <tool_call>...</tool_call> block.
+
+    Rejects unclosed tags, multiple <tool_call> blocks, or trailing non-JSON injection inside a tag.
+    Handles nested JSON strings that may themselves contain '</tool_call>'.
+    """
+    text = action_text.strip()
+    if not text:
+        raise ValueError("Empty action text.")
+
+    open_matches = list(_OPEN_TAG_RE.finditer(text))
+    if not open_matches:
+        if _CLOSE_TAG_RE.search(text):
+            raise ValueError("Unexpected closing </tool_call> tag without opening <tool_call>.")
+        return text
+
+    # Parse JSON starting right after the first <tool_call>, using JSONDecoder.raw_decode so
+    # string literals containing '</tool_call>' do not truncate parsing prematurely.
+    decoder = json.JSONDecoder()
+    start_after_open = open_matches[0].end()
+    ws_offset = len(text[start_after_open:]) - len(text[start_after_open:].lstrip())
+    json_start = start_after_open + ws_offset
+    if json_start >= len(text) or text[json_start] != "{":
+        raise ValueError("Expected a JSON object inside <tool_call>...</tool_call>.")
+
+    try:
+        _, json_end = decoder.raw_decode(text, json_start)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON inside <tool_call>: {exc.msg}") from exc
+
+    rest = text[json_end:].lstrip()
+    if not rest.startswith("</tool_call>"):
+        raise ValueError("Expected closing </tool_call> immediately after JSON object.")
+
+    after_close = rest[len("</tool_call>") :]
+    if _OPEN_TAG_RE.search(after_close) or _CLOSE_TAG_RE.search(after_close):
+        raise ValueError("Multiple <tool_call> blocks found; emit exactly one tool call per turn.")
+
+    return text[json_start:json_end]
 
 
 def parse_text_action(action_text: str) -> Action:
     """Parse an LLM text output containing raw JSON or <tool_call>{...}</tool_call> into an Action."""
-    text = action_text.strip()
-    match = _TOOL_TAG_RE.search(text)
-    json_blob = match.group(1) if match else text
-    data = json.loads(json_blob)
+    json_blob = _extract_single_tool_call_json(action_text)
+    try:
+        data = json.loads(json_blob)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON action: {exc.msg}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Tool call JSON must be an object, got {type(data).__name__}.")
+
     if "name" in data and "tool" not in data:
+        args = data.get("arguments", {})
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError("Tool 'arguments' must be a JSON object.")
+        is_term = (
+            bool(data["is_terminal"])
+            if "is_terminal" in data
+            else data["name"] == "submit"
+        )
         data = {
             "tool": data["name"],
-            "arguments": data.get("arguments", {}),
-            "is_terminal": data.get("name") == "submit" or bool(data.get("is_terminal", False)),
+            "arguments": args,
+            "thought": data.get("thought"),
+            "is_terminal": is_term,
         }
+    else:
+        args = data.get("arguments", {})
+        if args is None:
+            data = {**data, "arguments": {}}
+        elif not isinstance(args, dict):
+            raise ValueError("Tool 'arguments' must be a JSON object.")
+        if data.get("tool") == "submit" and "is_terminal" not in data:
+            data = {**data, "is_terminal": True}
+
     return Action.model_validate(data)
 
 
@@ -40,11 +106,15 @@ class SkyRLTextEnvAdapter:
         self._runner = EnvRunner(plugin)
         self.turns = 0
         self.max_turns = plugin.world_spec().max_steps
+        self._initialized = False
+        self._done = False
 
     def init(self, seed: int = 0, difficulty: int = 1) -> tuple[list[dict[str, str]], dict[str, Any]]:
         obs = self._runner.reset(seed, difficulty=difficulty)
         self.turns = 0
         self.max_turns = min(self._runner.current_task.max_steps, self._runner.world_spec.max_steps)
+        self._initialized = True
+        self._done = False
         tools_json = json.dumps(
             [
                 {
@@ -71,6 +141,7 @@ class SkyRLTextEnvAdapter:
                 "content": json.dumps(
                     {"instruction": obs.message, "visible_state": obs.visible_state},
                     sort_keys=True,
+                    default=str,
                 ),
             },
         ]
@@ -82,21 +153,41 @@ class SkyRLTextEnvAdapter:
         return messages, meta
 
     def step(self, action_text: str) -> dict[str, Any]:
+        if not self._initialized:
+            raise RuntimeError("SkyRLTextEnvAdapter.init() must be called before step().")
+        if self._done:
+            raise RuntimeError("Episode is already done; call init() to start a new episode.")
+
         self.turns += 1
         try:
             action = parse_text_action(action_text)
         except Exception as exc:
             # Surface malformed model output cleanly as an observation so RL learns format compliance.
+            done = self.turns >= self.max_turns
+            self._done = done
             return {
                 "observations": [
                     {"role": "user", "content": json.dumps({"ok": False, "parse_error": str(exc)})}
                 ],
                 "reward": 0.0,
-                "done": self.turns >= self.max_turns,
+                "done": done,
                 "metadata": {"parse_error": str(exc), "turns": self.turns},
             }
 
         res = self._runner.step(action)
+        done = bool(res.terminated or res.truncated or self.turns >= self.max_turns)
+        reward = float(res.reward)
+        meta = dict(res.info)
+        meta["turns"] = self.turns
+
+        # If max_turns was reached due to earlier parse-error turns, run verification once cleanly.
+        if done and not (res.terminated or res.truncated):
+            ver = self._runner.verify()
+            reward = float(ver.score if ver.passed else 0.0)
+            meta["verification"] = ver.model_dump()
+            meta["truncated_by_max_turns"] = True
+
+        self._done = done
         obs_payload = {
             "message": res.observation.message,
             "tool_result": res.observation.tool_result,
@@ -104,16 +195,20 @@ class SkyRLTextEnvAdapter:
             "error": res.observation.error,
         }
         return {
-            "observations": [{"role": "user", "content": json.dumps(obs_payload, sort_keys=True)}],
-            "reward": float(res.reward),
-            "done": bool(res.terminated or res.truncated),
-            "metadata": dict(res.info),
+            "observations": [
+                {"role": "user", "content": json.dumps(obs_payload, sort_keys=True, default=str)}
+            ],
+            "reward": reward,
+            "done": done,
+            "metadata": meta,
         }
 
     def close(self) -> None:
         return None
 
     def get_metrics(self) -> dict[str, Any]:
+        if not self._initialized:
+            raise RuntimeError("SkyRLTextEnvAdapter.init() must be called before get_metrics().")
         ver = self._runner.verify()
         return {
             "turns": self.turns,
@@ -153,7 +248,7 @@ class PrimeVerifiersAdapter:
                     ],
                     "visible_state": obs.visible_state,
                     "tools": [t.model_dump() for t in spec.tools],
-                    "max_steps": task.max_steps,
+                    "max_steps": min(task.max_steps, spec.max_steps),
                     "tags": list(task.tags),
                 }
             )
@@ -187,6 +282,7 @@ class GRPOBatchExporter:
                             "is_terminal": step.action.is_terminal,
                         },
                         sort_keys=True,
+                        default=str,
                     ),
                 }
             )
@@ -200,6 +296,7 @@ class GRPOBatchExporter:
                             "error": step.tool_error,
                         },
                         sort_keys=True,
+                        default=str,
                     ),
                 }
             )
@@ -215,14 +312,28 @@ class GRPOBatchExporter:
         """Convert a group of K rollouts for the same prompt into a GRPO-ready batch dict."""
         if not traces:
             raise ValueError("traces must be non-empty")
+        if not math.isfinite(eps) or eps < 0.0:
+            raise ValueError(f"eps={eps} must be finite and >= 0")
+
+        ref_domain = traces[0].domain
+        ref_task_id = traces[0].task_id
+        for t in traces[1:]:
+            if t.domain != ref_domain or t.task_id != ref_task_id:
+                raise ValueError(
+                    f"All traces in a GRPO group must share (domain, task_id); "
+                    f"expected ({ref_domain!r}, {ref_task_id!r}), got ({t.domain!r}, {t.task_id!r})."
+                )
 
         rewards = [
             float(t.verification.score if (t.verification and t.verification.passed) else 0.0)
             for t in traces
         ]
+        if any(not math.isfinite(r) for r in rewards):
+            raise ValueError("All rollout rewards must be finite.")
+
         mean_r = sum(rewards) / len(rewards)
         var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
-        std_r = math.sqrt(var_r)
+        std_r = math.sqrt(max(0.0, var_r))
         has_signal = std_r > 1e-9
 
         samples = []
@@ -242,8 +353,8 @@ class GRPOBatchExporter:
             )
 
         return {
-            "domain": traces[0].domain,
-            "task_id": traces[0].task_id,
+            "domain": ref_domain,
+            "task_id": ref_task_id,
             "group_size": len(traces),
             "mean_reward": round(mean_r, 6),
             "std_reward": round(std_r, 6),

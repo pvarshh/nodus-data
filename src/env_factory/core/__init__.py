@@ -1,6 +1,12 @@
 from env_factory.core.plugin import EnvBackend, PluginRegistry, TaskGen, VerticalPlugin, WorldGen
 from env_factory.core.runner import EnvRunner
-from env_factory.core.state import StateDiff, StateStore, canonical_hash, compute_state_diff
+from env_factory.core.state import (
+    StateDiff,
+    StateStore,
+    canonical_hash,
+    compute_state_diff,
+    strict_equal,
+)
 from env_factory.core.types import (
     Action,
     CheckEvidence,
@@ -43,4 +49,5 @@ __all__ = [
     "WorldSpec",
     "canonical_hash",
     "compute_state_diff",
+    "strict_equal",
 ]

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import functools
+import json
+import math
 from typing import Any, Iterable
 
 import jsonschema
 
 from env_factory.core.plugin import VerticalPlugin
-from env_factory.core.state import StateStore, canonical_hash
+from env_factory.core.state import StateStore, canonical_hash, canonical_json
 from env_factory.core.types import (
     Action,
     EpisodeTrace,
@@ -23,6 +26,27 @@ from env_factory.core.types import (
 )
 
 
+@functools.lru_cache(maxsize=256)
+def _compile_tool_validator(schema_json: str) -> Any:
+    schema = json.loads(schema_json)
+    validator_cls = jsonschema.validators.validator_for(schema)
+    validator_cls.check_schema(schema)
+    return validator_cls(schema)
+
+
+def _contains_non_finite_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(
+            _contains_non_finite_float(k) or _contains_non_finite_float(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_non_finite_float(v) for v in value)
+    return False
+
+
 class EnvRunner:
     """Domain-agnostic runtime executing any VerticalPlugin deterministically."""
 
@@ -34,6 +58,11 @@ class EnvRunner:
         self._backend = plugin.backend()
         self._verifier = plugin.verifier()
         self._tool_map = self._world_spec.tool_map()
+        self._tool_validators: dict[str, Any] = {}
+        for name, tool_spec in self._tool_map.items():
+            self._tool_validators[name] = _compile_tool_validator(
+                canonical_json(tool_spec.input_schema)
+            )
 
         self._world: WorldInstance | None = None
         self._task: TaskSpec | None = None
@@ -91,10 +120,23 @@ class EnvRunner:
                 f"difficulty={difficulty} out of WorldSpec range [{min_d}, {max_d}]"
             )
 
-        self._world = world if world is not None else self._world_gen.generate(seed, difficulty)
-        self._task = (
-            task if task is not None else self._task_gen.generate(self._world, seed, difficulty)
+        resolved_world = world if world is not None else self._world_gen.generate(seed, difficulty)
+        if resolved_world.domain != self._world_spec.domain:
+            raise ValueError(
+                f"WorldInstance domain '{resolved_world.domain}' does not match "
+                f"WorldSpec domain '{self._world_spec.domain}'."
+            )
+        resolved_task = (
+            task if task is not None else self._task_gen.generate(resolved_world, seed, difficulty)
         )
+        if resolved_task.domain != self._world_spec.domain:
+            raise ValueError(
+                f"TaskSpec domain '{resolved_task.domain}' does not match "
+                f"WorldSpec domain '{self._world_spec.domain}'."
+            )
+
+        self._world = resolved_world
+        self._task = resolved_task
         self._initial_state = copy.deepcopy(self._world.initial_state)
         self._initial_state_hash = canonical_hash(self._initial_state)
         self._store = StateStore(self._initial_state)
@@ -104,7 +146,7 @@ class EnvRunner:
         self._truncated = False
         self._last_verification = None
 
-        visible = self._backend.visible_state(self._store.read(), self._task)
+        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
         return Observation(
             step_index=0,
             message=self._task.instruction,
@@ -120,10 +162,12 @@ class EnvRunner:
         tool_spec = self._tool_map.get(action.tool)
         if tool_spec is None:
             return f"Unknown tool '{action.tool}'. Available: {sorted(self._tool_map)}"
-        try:
-            jsonschema.validate(instance=action.arguments, schema=tool_spec.input_schema)
-        except jsonschema.ValidationError as exc:
-            return f"Invalid arguments for tool '{action.tool}': {exc.message}"
+        if _contains_non_finite_float(action.arguments):
+            return f"Invalid arguments for tool '{action.tool}': non-finite float values (NaN/Inf) are disallowed."
+        validator = self._tool_validators[action.tool]
+        error = next(validator.iter_errors(action.arguments), None)
+        if error is not None:
+            return f"Invalid arguments for tool '{action.tool}': {error.message}"
         return None
 
     def step(self, action: Action | dict[str, Any]) -> StepResult:
@@ -134,8 +178,9 @@ class EnvRunner:
             raise RuntimeError("Episode is already done; call reset() or restore().")
 
         parsed = action if isinstance(action, Action) else Action.model_validate(action)
-        state_before = self._store.read()
-        hash_before = canonical_hash(state_before)
+        # Copy arguments so external mutations to the caller's dict cannot alter recorded trace.
+        parsed = parsed.model_copy(update={"arguments": copy.deepcopy(parsed.arguments)})
+        hash_before = self._store.hash()
 
         validation_error = self._validate_action(parsed)
         terminated = False
@@ -145,18 +190,22 @@ class EnvRunner:
         if validation_error is not None:
             tool_error = validation_error
             tool_payload = {"ok": False, "error": validation_error}
-            new_state = state_before
         elif parsed.tool == "submit" and parsed.is_terminal:
             terminated = True
             tool_payload = {"ok": True, "submitted": True}
-            new_state = state_before
         else:
             new_state, tool_payload, backend_done, tool_error = self._backend.execute_tool(
-                copy.deepcopy(state_before), parsed, self._task
+                self._store.read(), parsed, self._task
             )
+            if not isinstance(new_state, dict):
+                raise RuntimeError(
+                    f"Backend.execute_tool must return a dict state, got {type(new_state).__name__}"
+                )
+            self._store.replace(new_state)
             terminated = bool(backend_done or parsed.is_terminal)
 
-        self._store.replace(new_state)
+        # Invalidate any cached mid-episode verification once a step executes.
+        self._last_verification = None
         hash_after = self._store.hash()
         self._step_index += 1
 
@@ -165,17 +214,27 @@ class EnvRunner:
         self._terminated = terminated
         self._truncated = truncated
 
-        visible = self._backend.visible_state(self._store.read(), self._task)
+        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
+        tool_payload_copy = copy.deepcopy(tool_payload)
         msg = (
             f"Tool '{parsed.tool}' failed: {tool_error}"
             if tool_error
             else f"Tool '{parsed.tool}' executed."
         )
-        obs = Observation(
+        recorded_obs = Observation(
             step_index=self._step_index,
             message=msg,
-            tool_result=tool_payload,
+            tool_result=tool_payload_copy,
             visible_state=visible,
+            available_tools=tuple(t.name for t in self._world_spec.tools),
+            done=self.is_done,
+            error=tool_error,
+        )
+        returned_obs = Observation(
+            step_index=self._step_index,
+            message=msg,
+            tool_result=copy.deepcopy(tool_payload_copy),
+            visible_state=copy.deepcopy(visible),
             available_tools=tuple(t.name for t in self._world_spec.tools),
             done=self.is_done,
             error=tool_error,
@@ -185,7 +244,7 @@ class EnvRunner:
         tentative_record = StepRecord(
             step_index=self._step_index,
             action=parsed,
-            observation=obs,
+            observation=recorded_obs,
             reward=0.0,
             terminated=terminated,
             truncated=truncated,
@@ -213,7 +272,7 @@ class EnvRunner:
             info["verification"] = verification.model_dump()
 
         return StepResult(
-            observation=obs,
+            observation=returned_obs,
             reward=reward,
             terminated=terminated,
             truncated=truncated,
@@ -231,14 +290,23 @@ class EnvRunner:
             )
 
         snapshot_before_verify = self._store.hash()
+        initial_copy = copy.deepcopy(self._initial_state)
+        final_copy = self._store.read()
+        init_hash_before = canonical_hash(initial_copy)
+        final_hash_before = canonical_hash(final_copy)
+
         result = self._verifier.verify(
-            initial_state=copy.deepcopy(self._initial_state),
-            final_state=self._store.read(),
+            initial_state=initial_copy,
+            final_state=final_copy,
             trace=tuple(self._trace),
             task=self._task,
             world_spec=self._world_spec,
         )
-        if self._store.hash() != snapshot_before_verify:
+        if (
+            self._store.hash() != snapshot_before_verify
+            or canonical_hash(initial_copy) != init_hash_before
+            or canonical_hash(final_copy) != final_hash_before
+        ):
             raise RuntimeError("Verifier mutated environment state; verifiers must be pure.")
 
         enriched = result.model_copy(
@@ -264,25 +332,58 @@ class EnvRunner:
             trace_length=len(self._trace),
             terminated=self._terminated,
             truncated=self._truncated,
+            initial_state_hash=self._initial_state_hash,
+            trace=copy.deepcopy(tuple(self._trace)),
         )
 
     def restore(self, snapshot: Snapshot) -> Observation:
-        """Restore environment state and trace pointer back to an earlier Snapshot."""
+        """Restore environment state and exact trace back to a captured Snapshot."""
         if self._store is None or self._task is None or self._world is None:
             raise RuntimeError("EnvRunner.reset() must be called before restore().")
         if snapshot.domain != self._world_spec.domain or snapshot.task_id != self._task.task_id:
             raise ValueError("Snapshot does not match active domain/task.")
-        if snapshot.trace_length > len(self._trace):
-            raise ValueError("Cannot restore forward beyond current recorded trace.")
+        if snapshot.seed != self._world.seed:
+            raise ValueError(
+                f"Snapshot seed ({snapshot.seed}) does not match active seed ({self._world.seed})."
+            )
+        if snapshot.initial_state_hash and snapshot.initial_state_hash != self._initial_state_hash:
+            raise ValueError("Snapshot initial_state_hash does not match active episode initial state.")
+        computed_hash = canonical_hash(snapshot.state)
+        if computed_hash != snapshot.state_hash:
+            raise ValueError("Snapshot state_hash does not match canonical_hash(snapshot.state).")
+
+        if snapshot.trace is not None:
+            if len(snapshot.trace) != snapshot.trace_length:
+                raise ValueError("Snapshot trace_length does not match len(snapshot.trace).")
+            if snapshot.step_index != snapshot.trace_length:
+                raise ValueError("Snapshot step_index does not match trace_length.")
+            if snapshot.trace:
+                if snapshot.trace[-1].state_hash_after != snapshot.state_hash:
+                    raise ValueError("Snapshot trace tail state_hash_after does not match state_hash.")
+            elif snapshot.state_hash != self._initial_state_hash:
+                raise ValueError("Empty-trace snapshot state_hash does not match initial_state_hash.")
+            restored_trace = list(copy.deepcopy(snapshot.trace))
+        else:
+            if snapshot.trace_length > len(self._trace):
+                raise ValueError("Cannot restore forward beyond current recorded trace.")
+            if snapshot.trace_length > 0:
+                if self._trace[snapshot.trace_length - 1].state_hash_after != snapshot.state_hash:
+                    raise ValueError(
+                        "Legacy snapshot state_hash does not match current trace at trace_length; "
+                        "cross-branch restore requires a snapshot carrying its trace."
+                    )
+            elif snapshot.state_hash != self._initial_state_hash:
+                raise ValueError("Snapshot state_hash does not match initial_state_hash.")
+            restored_trace = self._trace[: snapshot.trace_length]
 
         self._store.replace(snapshot.state)
-        self._trace = self._trace[: snapshot.trace_length]
+        self._trace = restored_trace
         self._step_index = snapshot.step_index
         self._terminated = snapshot.terminated
         self._truncated = snapshot.truncated
         self._last_verification = None
 
-        visible = self._backend.visible_state(self._store.read(), self._task)
+        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
         return Observation(
             step_index=self._step_index,
             message=f"Restored snapshot at step {self._step_index}.",
@@ -315,7 +416,7 @@ class EnvRunner:
             instruction=self._task.instruction,
             initial_state_hash=self._initial_state_hash,
             final_state_hash=self._store.hash(),
-            steps=tuple(self._trace),
+            steps=copy.deepcopy(tuple(self._trace)),
             verification=verification,
             total_reward=sum(s.reward for s in self._trace),
         )

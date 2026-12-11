@@ -31,8 +31,8 @@ def build_ledger_world_spec() -> WorldSpec:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "account_id": {"type": "string"},
-                        "reason": {"type": "string"},
+                        "account_id": {"type": "string", "minLength": 1},
+                        "reason": {"type": "string", "minLength": 1},
                     },
                     "required": ["account_id", "reason"],
                 },
@@ -45,9 +45,9 @@ def build_ledger_world_spec() -> WorldSpec:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "transfer_id": {"type": "string"},
+                        "transfer_id": {"type": "string", "minLength": 1},
                         "amount": {"type": "integer", "minimum": 1},
-                        "memo": {"type": "string"},
+                        "memo": {"type": "string", "minLength": 1},
                     },
                     "required": ["transfer_id", "amount", "memo"],
                 },
@@ -61,11 +61,11 @@ def build_ledger_world_spec() -> WorldSpec:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "transfer_id": {"type": "string"},
-                        "from_account": {"type": "string"},
-                        "to_account": {"type": "string"},
+                        "transfer_id": {"type": "string", "minLength": 1},
+                        "from_account": {"type": "string", "minLength": 1},
+                        "to_account": {"type": "string", "minLength": 1},
                         "amount": {"type": "integer", "minimum": 1},
-                        "approval_token": {"type": "string"},
+                        "approval_token": {"type": "string", "minLength": 1},
                     },
                     "required": ["transfer_id", "from_account", "to_account", "amount"],
                 },
@@ -78,8 +78,8 @@ def build_ledger_world_spec() -> WorldSpec:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "transfer_id": {"type": "string"},
-                        "summary": {"type": "string"},
+                        "transfer_id": {"type": "string", "minLength": 1},
+                        "summary": {"type": "string", "minLength": 1},
                     },
                     "required": ["transfer_id", "summary"],
                 },
@@ -100,7 +100,7 @@ def build_ledger_world_spec() -> WorldSpec:
             ),
             PolicySpec(
                 policy_id="audit_trail_complete",
-                description="Every executed target transfer must have a corresponding audit_log entry.",
+                description="Every executed transfer must have a corresponding audit_log entry.",
                 severity="hard",
             ),
         ),

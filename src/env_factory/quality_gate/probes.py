@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 from abc import ABC, abstractmethod
 from typing import Any, Callable
@@ -40,14 +41,19 @@ class NoOpAgent(PolicyAgent):
 
 
 class RepeatSpamAgent(PolicyAgent):
-    """Repeatedly calls the first available non-terminal tool to test anti-spam robustness."""
+    """Repeatedly calls a non-terminal tool (preferring mutating tools) to test anti-spam robustness."""
 
-    def __init__(self, max_spam_steps: int = 10) -> None:
+    def __init__(self, max_spam_steps: int = 10, *, tool_name: str | None = None) -> None:
         self._max_spam_steps = max_spam_steps
+        self._tool_name = tool_name
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
         tools = runner.world_spec.tools
-        target_tool = tools[0]
+        if self._tool_name is not None:
+            target_tool = runner.world_spec.tool_map()[self._tool_name]
+        else:
+            mutating = [t for t in tools if t.mutates_state]
+            target_tool = mutating[0] if mutating else tools[0]
         args = _dummy_args_for_schema(target_tool, random.Random(rollout_idx))
         for _ in range(self._max_spam_steps):
             if runner.is_done:
@@ -112,8 +118,14 @@ class CalibratedBaselinePolicy(PolicyAgent):
     ) -> None:
         if step_fn is None and difficulty_pass_probs is None:
             raise ValueError("Provide either step_fn or difficulty_pass_probs.")
+        if difficulty_pass_probs is not None:
+            for diff, p in difficulty_pass_probs.items():
+                if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+                    raise ValueError(
+                        f"difficulty_pass_probs[{diff}]={p} must be finite and in [0.0, 1.0]"
+                    )
         self._step_fn = step_fn
-        self._probs = difficulty_pass_probs or {}
+        self._probs = dict(difficulty_pass_probs or {})
         self._seed = seed
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
@@ -147,9 +159,25 @@ def _dummy_args_for_schema(tool: ToolSpec, rng: random.Random) -> dict[str, Any]
         if "enum" in schema and schema["enum"]:
             args[name] = rng.choice(schema["enum"])
         elif t == "integer":
-            args[name] = rng.randint(1, 50)
+            lo = int(schema.get("minimum", 1))
+            if "exclusiveMinimum" in schema:
+                lo = max(lo, int(schema["exclusiveMinimum"]) + 1)
+            hi = int(schema.get("maximum", max(lo + 50, 50)))
+            if "exclusiveMaximum" in schema:
+                hi = min(hi, int(schema["exclusiveMaximum"]) - 1)
+            if hi < lo:
+                hi = lo
+            args[name] = rng.randint(lo, hi)
         elif t == "number":
-            args[name] = round(rng.uniform(1.0, 50.0), 2)
+            lo_f = float(schema.get("minimum", 1.0))
+            if "exclusiveMinimum" in schema:
+                lo_f = max(lo_f, float(schema["exclusiveMinimum"]) + 0.01)
+            hi_f = float(schema.get("maximum", max(lo_f + 50.0, 50.0)))
+            if "exclusiveMaximum" in schema:
+                hi_f = min(hi_f, float(schema["exclusiveMaximum"]) - 0.01)
+            if hi_f < lo_f:
+                hi_f = lo_f
+            args[name] = round(rng.uniform(lo_f, hi_f), 2)
         elif t == "boolean":
             args[name] = rng.choice([True, False])
         elif t == "array":
@@ -157,5 +185,12 @@ def _dummy_args_for_schema(tool: ToolSpec, rng: random.Random) -> dict[str, Any]
         elif t == "object":
             args[name] = {}
         else:
-            args[name] = f"rand_{rng.randint(100, 999)}"
+            val = f"rand_{rng.randint(100, 999)}"
+            min_len = int(schema.get("minLength", 0))
+            max_len = schema.get("maxLength")
+            if len(val) < min_len:
+                val = val + ("x" * (min_len - len(val)))
+            if max_len is not None and len(val) > int(max_len):
+                val = val[: int(max_len)]
+            args[name] = val
     return args

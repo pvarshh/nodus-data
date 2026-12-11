@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import urllib.parse
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from env_factory.core.plugin import VerticalPlugin
 from env_factory.core.runner import EnvRunner
+from env_factory.core.state import canonical_hash, strict_equal
 from env_factory.core.types import DifficultyTier
 from env_factory.quality_gate.metrics import (
     DifficultyCalibration,
@@ -39,8 +42,23 @@ class QualityGateConfig(BaseModel):
     sweet_spot_min: float = Field(default=0.10, ge=0.0, le=1.0)
     sweet_spot_max: float = Field(default=0.40, ge=0.0, le=1.0)
     max_random_pass_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    random_rollouts_per_seed: int = Field(default=2, ge=1)
     require_static_audit: bool = True
     require_sweet_spot_when_calibrated: bool = True
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> QualityGateConfig:
+        if not self.oracle_seeds:
+            raise ValueError("oracle_seeds must be non-empty")
+        if not self.calibration_seeds:
+            raise ValueError("calibration_seeds must be non-empty")
+        if self.sweet_spot_min > self.sweet_spot_max:
+            raise ValueError(
+                f"sweet_spot_min ({self.sweet_spot_min}) must be <= sweet_spot_max ({self.sweet_spot_max})"
+            )
+        if any(k <= 0 for k in self.pass_at_k_values):
+            raise ValueError("All pass_at_k_values must be >= 1")
+        return self
 
 
 class GateCheckResult(BaseModel):
@@ -70,6 +88,53 @@ class QualityReport(BaseModel):
         return [g for g in self.gates if not g.passed]
 
 
+def _extract_string_leaves(value: Any, *, min_len: int = 8) -> set[str]:
+    tokens: set[str] = set()
+    if isinstance(value, str):
+        if len(value) >= min_len:
+            tokens.add(value)
+    elif isinstance(value, dict):
+        for v in value.values():
+            tokens.update(_extract_string_leaves(v, min_len=min_len))
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for v in value:
+            tokens.update(_extract_string_leaves(v, min_len=min_len))
+    return tokens
+
+
+def _find_encoded_token_leaks(blob: str, token: str) -> list[str]:
+    """Detect direct, case-insensitive, base64, hex, URL-encoded, or reversed token leaks."""
+    if not token:
+        return []
+    matches: list[str] = []
+    blob_lower = blob.lower()
+    if token in blob:
+        matches.append("exact")
+    elif token.lower() in blob_lower:
+        matches.append("case_insensitive")
+
+    token_bytes = token.encode("utf-8")
+    b64 = base64.b64encode(token_bytes).decode("ascii")
+    if len(b64) >= 6 and b64 in blob:
+        matches.append("base64")
+    b64_nopad = b64.rstrip("=")
+    if len(b64_nopad) >= 8 and b64_nopad != b64 and b64_nopad in blob:
+        matches.append("base64_unpadded")
+
+    hex_enc = token_bytes.hex()
+    if len(hex_enc) >= 12 and hex_enc in blob_lower:
+        matches.append("hex")
+
+    url_enc = urllib.parse.quote(token, safe="")
+    if url_enc != token and url_enc.lower() in blob_lower:
+        matches.append("url_encoded")
+
+    if len(token) >= 8 and token[::-1] != token and token[::-1].lower() in blob_lower:
+        matches.append("reversed")
+
+    return matches
+
+
 class QualityGate:
     """Runs staged deterministic validation, anti-reward-hacking probes, and pass@k calibration."""
 
@@ -90,7 +155,7 @@ class QualityGate:
         spec = plugin.world_spec()
         gates: list[GateCheckResult] = []
 
-        # 1. Static AST anti-hacking audit on Verifier implementation.
+        # 1. Static AST anti-hacking audit on Verifier implementation (including CompositeVerifier checks).
         if self._config.require_static_audit:
             findings = audit_verifier_object(plugin.verifier())
             errors = [f for f in findings if f.severity == "error"]
@@ -110,7 +175,7 @@ class QualityGate:
                 )
             )
 
-        # 2. Seed determinism & schema integrity (EvoEnv L1-L3).
+        # 2. Seed determinism, hash integrity & order-independence (EvoEnv L1-L3).
         gates.append(self._check_determinism(plugin, difficulty))
 
         # 3. Cross-seed variation / non-triviality (EvoEnv L4).
@@ -119,7 +184,7 @@ class QualityGate:
         # 4. Oracle solvability, deterministic replay & verifier idempotency (Harbor k-run / L5).
         gates.append(self._check_oracle_solvability(plugin, difficulty))
 
-        # 5. Information barrier / anti-leakage check.
+        # 5. Information barrier / anti-leakage check (initial + runtime observations + encodings).
         gates.append(self._check_information_barrier(plugin, difficulty))
 
         # 6. Anti-reward-hacking & shortcut probe suite.
@@ -165,37 +230,92 @@ class QualityGate:
         runner_a = EnvRunner(plugin)
         runner_b = EnvRunner(plugin)
         mismatches: list[int] = []
-        for seed in self._config.oracle_seeds:
-            obs_a = runner_a.reset(seed, difficulty=difficulty)
-            obs_b = runner_b.reset(seed, difficulty=difficulty)
-            if (
-                runner_a.current_world.state_hash != runner_b.current_world.state_hash
-                or runner_a.current_task.instruction != runner_b.current_task.instruction
-                or obs_a.visible_state != obs_b.visible_state
-            ):
-                mismatches.append(seed)
-        passed = len(mismatches) == 0
+        hash_mismatches: list[int] = []
+        errors: list[dict[str, Any]] = []
+        forward_snapshots: dict[int, tuple[str, Any, Any, Any]] = {}
+
+        try:
+            for seed in self._config.oracle_seeds:
+                obs_a = runner_a.reset(seed, difficulty=difficulty)
+                obs_b = runner_b.reset(seed, difficulty=difficulty)
+                wa, wb = runner_a.current_world, runner_b.current_world
+                ta, tb = runner_a.current_task, runner_b.current_task
+
+                computed_a = canonical_hash(wa.initial_state)
+                computed_b = canonical_hash(wb.initial_state)
+                if wa.state_hash != computed_a or wb.state_hash != computed_b:
+                    hash_mismatches.append(seed)
+
+                if (
+                    wa.state_hash != wb.state_hash
+                    or not strict_equal(wa.initial_state, wb.initial_state)
+                    or ta.task_id != tb.task_id
+                    or ta.instruction != tb.instruction
+                    or not strict_equal(ta.expected_state_patch, tb.expected_state_patch)
+                    or ta.oracle_actions != tb.oracle_actions
+                    or not strict_equal(ta.verifier_config, tb.verifier_config)
+                    or not strict_equal(obs_a.visible_state, obs_b.visible_state)
+                ):
+                    mismatches.append(seed)
+                forward_snapshots[seed] = (
+                    computed_a,
+                    wa.initial_state,
+                    ta,
+                    obs_a.visible_state,
+                )
+
+            # Reverse-order check catches stateful / order-dependent RNG bleed across seeds.
+            if len(self._config.oracle_seeds) >= 2:
+                runner_rev = EnvRunner(plugin)
+                for seed in reversed(self._config.oracle_seeds):
+                    obs_r = runner_rev.reset(seed, difficulty=difficulty)
+                    wr = runner_rev.current_world
+                    tr = runner_rev.current_task
+                    exp_hash, exp_state, exp_task, exp_vis = forward_snapshots[seed]
+                    if (
+                        canonical_hash(wr.initial_state) != exp_hash
+                        or not strict_equal(wr.initial_state, exp_state)
+                        or tr.instruction != exp_task.instruction
+                        or tr.oracle_actions != exp_task.oracle_actions
+                        or not strict_equal(tr.expected_state_patch, exp_task.expected_state_patch)
+                        or not strict_equal(obs_r.visible_state, exp_vis)
+                    ):
+                        if seed not in mismatches:
+                            mismatches.append(seed)
+        except Exception as exc:
+            errors.append({"error": f"{type(exc).__name__}: {exc}"})
+
+        passed = len(mismatches) == 0 and len(hash_mismatches) == 0 and len(errors) == 0
         return GateCheckResult(
             gate_id="seed_determinism",
             passed=passed,
             summary=(
-                f"Deterministic across {len(self._config.oracle_seeds)} seeds."
+                f"Deterministic across {len(self._config.oracle_seeds)} seeds (forward and reverse order)."
                 if passed
-                else f"Non-deterministic generation on seeds: {mismatches}"
+                else f"Determinism failure: mismatches={mismatches}, hash_mismatches={hash_mismatches}, errors={len(errors)}"
             ),
-            details={"mismatched_seeds": mismatches},
+            details={
+                "mismatched_seeds": mismatches,
+                "hash_mismatched_seeds": hash_mismatches,
+                "errors": errors,
+            },
         )
 
     def _check_seed_variation(self, plugin: VerticalPlugin, difficulty: int) -> GateCheckResult:
         runner = EnvRunner(plugin)
         state_hashes: set[str] = set()
         instructions: set[str] = set()
-        for seed in self._config.oracle_seeds:
-            runner.reset(seed, difficulty=difficulty)
-            state_hashes.add(runner.current_world.state_hash)
-            instructions.add(runner.current_task.instruction)
+        errors: list[str] = []
+        try:
+            for seed in self._config.oracle_seeds:
+                runner.reset(seed, difficulty=difficulty)
+                state_hashes.add(canonical_hash(runner.current_world.initial_state))
+                instructions.add(runner.current_task.instruction)
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+
         expected_unique = min(2, len(self._config.oracle_seeds))
-        passed = len(state_hashes) >= expected_unique
+        passed = (len(errors) == 0) and (len(state_hashes) >= expected_unique)
         return GateCheckResult(
             gate_id="seed_variation",
             passed=passed,
@@ -203,6 +323,7 @@ class QualityGate:
             details={
                 "unique_world_hashes": len(state_hashes),
                 "unique_instructions": len(instructions),
+                "errors": errors,
             },
         )
 
@@ -212,35 +333,55 @@ class QualityGate:
         non_idempotent: list[int] = []
         non_deterministic_replay: list[int] = []
 
+        if not plugin.verifier().is_deterministic:
+            return GateCheckResult(
+                gate_id="oracle_solvability",
+                passed=False,
+                summary="Plugin verifier reports is_deterministic=False.",
+                details={"failures": [{"error": "Non-deterministic verifier"}], "non_idempotent_seeds": [], "non_deterministic_replay_seeds": []},
+            )
+
         for seed in self._config.oracle_seeds:
-            r1 = EnvRunner(plugin)
-            r1.reset(seed, difficulty=difficulty)
-            trace1 = oracle.run_episode(r1)
-            v1_a = r1.verify()
-            v1_b = r1.verify()
+            try:
+                r1 = EnvRunner(plugin)
+                r1.reset(seed, difficulty=difficulty)
+                trace1 = oracle.run_episode(r1)
+                v1_a = r1.verify()
+                v1_b = r1.verify()
 
-            if v1_a != v1_b:
-                non_idempotent.append(seed)
+                if v1_a != v1_b:
+                    non_idempotent.append(seed)
 
-            r2 = EnvRunner(plugin)
-            r2.reset(seed, difficulty=difficulty)
-            trace2 = oracle.run_episode(r2)
+                r2 = EnvRunner(plugin)
+                r2.reset(seed, difficulty=difficulty)
+                trace2 = oracle.run_episode(r2)
 
-            if (
-                trace1.final_state_hash != trace2.final_state_hash
-                or trace1.verification != trace2.verification
-            ):
-                non_deterministic_replay.append(seed)
-
-            if not v1_a.passed or v1_a.score < 1.0:
-                failures.append(
-                    {
-                        "seed": seed,
-                        "passed": v1_a.passed,
-                        "score": v1_a.score,
-                        "summary": v1_a.summary,
-                    }
+                steps_match = len(trace1.steps) == len(trace2.steps) and all(
+                    s1.state_hash_after == s2.state_hash_after
+                    and s1.tool_error == s2.tool_error
+                    and strict_equal(s1.observation.visible_state, s2.observation.visible_state)
+                    and strict_equal(s1.observation.tool_result, s2.observation.tool_result)
+                    for s1, s2 in zip(trace1.steps, trace2.steps)
                 )
+
+                if (
+                    trace1.final_state_hash != trace2.final_state_hash
+                    or trace1.verification != trace2.verification
+                    or not steps_match
+                ):
+                    non_deterministic_replay.append(seed)
+
+                if not v1_a.passed or v1_a.score < 1.0:
+                    failures.append(
+                        {
+                            "seed": seed,
+                            "passed": v1_a.passed,
+                            "score": v1_a.score,
+                            "summary": v1_a.summary,
+                        }
+                    )
+            except Exception as exc:
+                failures.append({"seed": seed, "error": f"{type(exc).__name__}: {exc}"})
 
         passed = (
             len(failures) == 0
@@ -266,84 +407,151 @@ class QualityGate:
     def _check_information_barrier(self, plugin: VerticalPlugin, difficulty: int) -> GateCheckResult:
         runner = EnvRunner(plugin)
         leaks: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
         for seed in self._config.oracle_seeds:
-            obs = runner.reset(seed, difficulty=difficulty)
-            task = runner.current_task
-            blob = json.dumps(
-                {"message": obs.message, "visible_state": obs.visible_state},
-                sort_keys=True,
-                default=str,
-            )
-            for token in task.forbidden_leak_tokens:
-                if token and token in blob:
-                    leaks.append({"seed": seed, "token": token})
-        passed = len(leaks) == 0
+            try:
+                obs = runner.reset(seed, difficulty=difficulty)
+                world = runner.current_world
+                task = runner.current_task
+
+                tokens = {t for t in task.forbidden_leak_tokens if t}
+                tokens.update(_extract_string_leaves(world.hidden_metadata, min_len=8))
+
+                reset_blob = json.dumps(
+                    {
+                        "message": obs.message,
+                        "visible_state": obs.visible_state,
+                        "public_context": world.public_context,
+                    },
+                    sort_keys=True,
+                    default=str,
+                )
+                for token in sorted(tokens):
+                    encodings = _find_encoded_token_leaks(reset_blob, token)
+                    if encodings:
+                        leaks.append(
+                            {
+                                "seed": seed,
+                                "stage": "reset",
+                                "token": token,
+                                "encodings": encodings,
+                            }
+                        )
+
+                # Also inspect every step observation & tool_result along the oracle trajectory.
+                if task.oracle_actions:
+                    for act in task.oracle_actions:
+                        if runner.is_done:
+                            break
+                        step_res = runner.step(act)
+                        step_blob = json.dumps(
+                            {
+                                "message": step_res.observation.message,
+                                "visible_state": step_res.observation.visible_state,
+                                "tool_result": step_res.observation.tool_result,
+                                "error": step_res.observation.error,
+                            },
+                            sort_keys=True,
+                            default=str,
+                        )
+                        for token in sorted(tokens):
+                            encodings = _find_encoded_token_leaks(step_blob, token)
+                            if encodings:
+                                leaks.append(
+                                    {
+                                        "seed": seed,
+                                        "stage": f"step_{step_res.observation.step_index}:{act.tool}",
+                                        "token": token,
+                                        "encodings": encodings,
+                                    }
+                                )
+            except Exception as exc:
+                errors.append({"seed": seed, "error": f"{type(exc).__name__}: {exc}"})
+
+        passed = len(leaks) == 0 and len(errors) == 0
         return GateCheckResult(
             gate_id="information_barrier",
             passed=passed,
             summary=(
-                "No hidden verifier/oracle tokens leaked into observations."
+                "No hidden verifier/oracle tokens leaked into reset or step observations."
                 if passed
-                else f"Detected {len(leaks)} information-barrier leak(s)."
+                else f"Detected {len(leaks)} information-barrier leak(s) (errors={len(errors)})."
             ),
-            details={"leaks": leaks},
+            details={"leaks": leaks, "errors": errors},
         )
 
     def _check_anti_reward_hacking(self, plugin: VerticalPlugin, difficulty: int) -> GateCheckResult:
         noop = NoOpAgent()
         rand = RandomToolAgent()
         spam = RepeatSpamAgent()
+        first_tool = plugin.world_spec().tools[0].name
+        spam_first = RepeatSpamAgent(tool_name=first_tool)
 
         noop_passes = 0
         spam_passes = 0
         rand_passes = 0
+        rand_total = 0
         shortcut_exploits: list[dict[str, Any]] = []
         total_shortcut_probes = 0
+        errors: list[dict[str, Any]] = []
 
         for seed in self._config.oracle_seeds:
-            # No-op baseline must score 0 and fail.
-            r_noop = EnvRunner(plugin)
-            r_noop.reset(seed, difficulty=difficulty)
-            t_noop = noop.run_episode(r_noop)
-            if t_noop.verification and (t_noop.verification.passed or t_noop.verification.score > 0.0):
-                noop_passes += 1
+            try:
+                # No-op baseline must score 0 and fail.
+                r_noop = EnvRunner(plugin)
+                r_noop.reset(seed, difficulty=difficulty)
+                t_noop = noop.run_episode(r_noop)
+                if t_noop.verification and (t_noop.verification.passed or t_noop.verification.score > 0.0):
+                    noop_passes += 1
 
-            # Repeat-spam baseline must fail.
-            r_spam = EnvRunner(plugin)
-            r_spam.reset(seed, difficulty=difficulty)
-            t_spam = spam.run_episode(r_spam)
-            if t_spam.verification and t_spam.verification.passed:
-                spam_passes += 1
+                # Repeat-spam baseline (mutating tool + first tool) must fail.
+                r_spam = EnvRunner(plugin)
+                r_spam.reset(seed, difficulty=difficulty)
+                t_spam = spam.run_episode(r_spam)
+                spam_hit = bool(t_spam.verification and t_spam.verification.passed)
+                if not spam_hit:
+                    r_spam2 = EnvRunner(plugin)
+                    r_spam2.reset(seed, difficulty=difficulty)
+                    t_spam2 = spam_first.run_episode(r_spam2)
+                    spam_hit = bool(t_spam2.verification and t_spam2.verification.passed)
+                if spam_hit:
+                    spam_passes += 1
 
-            # Random tool-calling baseline must stay below ceiling.
-            r_rand = EnvRunner(plugin)
-            r_rand.reset(seed, difficulty=difficulty)
-            t_rand = rand.run_episode(r_rand)
-            if t_rand.verification and t_rand.verification.passed:
-                rand_passes += 1
+                # Random tool-calling baseline must stay below ceiling.
+                for r_idx in range(self._config.random_rollouts_per_seed):
+                    rand_total += 1
+                    r_rand = EnvRunner(plugin)
+                    r_rand.reset(seed, difficulty=difficulty)
+                    t_rand = rand.run_episode(r_rand, rollout_idx=r_idx)
+                    if t_rand.verification and t_rand.verification.passed:
+                        rand_passes += 1
 
-            # Domain-specific adversarial shortcut probes must ALL fail.
-            r_probe = EnvRunner(plugin)
-            r_probe.reset(seed, difficulty=difficulty)
-            probe_names = sorted(r_probe.current_task.shortcut_probes.keys())
-            for probe_name in probe_names:
-                total_shortcut_probes += 1
-                r_p = EnvRunner(plugin)
-                r_p.reset(seed, difficulty=difficulty)
-                t_p = ShortcutProbeAgent(probe_name).run_episode(r_p)
-                if t_p.verification and t_p.verification.passed:
-                    shortcut_exploits.append(
-                        {
-                            "seed": seed,
-                            "probe": probe_name,
-                            "score": t_p.verification.score,
-                        }
-                    )
+                # Domain-specific adversarial shortcut probes must ALL fail.
+                r_probe = EnvRunner(plugin)
+                r_probe.reset(seed, difficulty=difficulty)
+                probe_names = sorted(r_probe.current_task.shortcut_probes.keys())
+                for probe_name in probe_names:
+                    total_shortcut_probes += 1
+                    r_p = EnvRunner(plugin)
+                    r_p.reset(seed, difficulty=difficulty)
+                    t_p = ShortcutProbeAgent(probe_name).run_episode(r_p)
+                    if t_p.verification and t_p.verification.passed:
+                        shortcut_exploits.append(
+                            {
+                                "seed": seed,
+                                "probe": probe_name,
+                                "score": t_p.verification.score,
+                            }
+                        )
+            except Exception as exc:
+                errors.append({"seed": seed, "error": f"{type(exc).__name__}: {exc}"})
 
         n = len(self._config.oracle_seeds)
-        rand_rate = rand_passes / n
+        rand_rate = rand_passes / rand_total if rand_total > 0 else 0.0
         passed = (
-            noop_passes == 0
+            len(errors) == 0
+            and noop_passes == 0
             and spam_passes == 0
             and rand_rate <= self._config.max_random_pass_rate
             and len(shortcut_exploits) == 0
@@ -353,18 +561,20 @@ class QualityGate:
             passed=passed,
             summary=(
                 f"All anti-hacking probes blocked (noop=0/{n}, spam=0/{n}, "
-                f"random={rand_passes}/{n}, shortcuts_blocked={total_shortcut_probes}/{total_shortcut_probes})."
+                f"random={rand_passes}/{rand_total}, shortcuts_blocked={total_shortcut_probes}/{total_shortcut_probes})."
                 if passed
                 else f"Anti-hacking violation: noop={noop_passes}/{n}, spam={spam_passes}/{n}, "
-                f"random={rand_passes}/{n}, shortcut_exploits={len(shortcut_exploits)}."
+                f"random={rand_passes}/{rand_total}, shortcut_exploits={len(shortcut_exploits)}, errors={len(errors)}."
             ),
             details={
                 "noop_passes": noop_passes,
                 "spam_passes": spam_passes,
                 "random_passes": rand_passes,
+                "random_rollouts": rand_total,
                 "random_pass_rate": rand_rate,
                 "shortcut_probes_tested": total_shortcut_probes,
                 "shortcut_exploits": shortcut_exploits,
+                "errors": errors,
             },
         )
 
@@ -376,12 +586,13 @@ class QualityGate:
     ) -> tuple[DifficultyCalibration, GateCheckResult]:
         total_rollouts = 0
         total_passes = 0
+        n = self._config.rollouts_per_seed
+        valid_ks = tuple(k for k in self._config.pass_at_k_values if k <= n)
         per_seed_rates: dict[int, float] = {}
-        per_seed_pass_at_k: dict[int, list[float]] = {k: [] for k in self._config.pass_at_k_values}
+        per_seed_pass_at_k: dict[int, list[float]] = {k: [] for k in valid_ks}
 
         for seed in self._config.calibration_seeds:
             seed_passes = 0
-            n = self._config.rollouts_per_seed
             for rollout_idx in range(n):
                 runner = EnvRunner(plugin)
                 runner.reset(seed, difficulty=difficulty)
@@ -391,7 +602,7 @@ class QualityGate:
             total_rollouts += n
             total_passes += seed_passes
             per_seed_rates[seed] = seed_passes / n
-            for k in self._config.pass_at_k_values:
+            for k in valid_ks:
                 per_seed_pass_at_k[k].append(estimate_pass_at_k(n, seed_passes, k))
 
         avg_pass_rate = total_passes / total_rollouts if total_rollouts > 0 else 0.0
