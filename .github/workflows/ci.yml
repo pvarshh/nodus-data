@@ -1,0 +1,474 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: Pytest Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,openenv]"
+      - name: Run full pytest suite
+        run: pytest -v
+
+  harbor-docker:
+    name: Harbor Docker E2E (Oracle + Custom Python Policy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install env-factory and Harbor CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,openenv]" "harbor==0.28.0"
+      - name: Build and verify exported Harbor tasks in Docker + harbor run
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          import textwrap
+          from pathlib import Path
+
+          from env_factory import LedgerOpsPlugin, export_harbor_bundle
+
+          def run_cmd(cmd, *, cwd=None, check=True):
+              print("+", " ".join(str(c) for c in cmd), flush=True)
+              proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+              if proc.stdout:
+                  print(proc.stdout, flush=True)
+              if proc.stderr:
+                  print(proc.stderr, file=sys.stderr, flush=True)
+              if check and proc.returncode != 0:
+                  raise RuntimeError(f"Command failed (rc={proc.returncode}): {cmd}")
+              return proc
+
+          def collect_harbor_rewards(job_dir: Path) -> list[float]:
+              rewards: list[float] = []
+              for rfile in sorted(job_dir.rglob("reward.json")):
+                  data = json.loads(rfile.read_text(encoding="utf-8"))
+                  rewards.append(float(data["reward"]))
+              if not rewards:
+                  for rfile in sorted(job_dir.rglob("reward.txt")):
+                      rewards.append(float(rfile.read_text(encoding="utf-8").strip()))
+              if not rewards:
+                  for res_file in sorted(job_dir.rglob("result.json")):
+                      data = json.loads(res_file.read_text(encoding="utf-8"))
+                      vr = data.get("verifier_result") or {}
+                      rw = vr.get("rewards") or {}
+                      if "reward" in rw:
+                          rewards.append(float(rw["reward"]))
+              return rewards
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+
+              # 1. Export built-in LedgerOpsPlugin Harbor bundle
+              ledger_export = root / "ledger_export"
+              ledger_bundle = export_harbor_bundle(
+                  LedgerOpsPlugin(), ledger_export, seed=77, difficulty=3
+              )
+              assert (ledger_bundle / "environment" / "Dockerfile").is_file()
+              assert (ledger_bundle / "tests" / "verifier_bundle.pkl").is_file()
+
+              # 2. Create a brand-new non-ledger domain plugin with arbitrary custom Python
+              #    PolicyAssertions + StatePredicateCheck, export it, then DELETE the plugin source!
+              plugin_path = root / "cold_chain_pharma_plugin.py"
+              plugin_path.write_text(textwrap.dedent('''
+          from __future__ import annotations
+          import hashlib
+          from typing import Any
+          from env_factory.core.plugin import EnvBackend, TaskGen, Verifier, VerticalPlugin, WorldGen
+          from env_factory.core.state import canonical_hash
+          from env_factory.core.types import Action, PolicySpec, TaskSpec, ToolSpec, WorldInstance, WorldSpec
+          from env_factory.verifier.base import CompositeVerifier, VerifyContext
+          from env_factory.verifier.checks import (
+              ActionTraceCheck,
+              NoUnintendedMutationCheck,
+              PolicyAssertion,
+              StateDiffCheck,
+              StatePredicateCheck,
+          )
+
+          def _seal_digest(lot_id: str, temp_c: float, inspector: str) -> str:
+              return hashlib.sha256(f"{lot_id}:{temp_c:.1f}:{inspector}".encode()).hexdigest()[:16]
+
+          def _check_cold_chain_temp_band(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
+              violations = [
+                  (lot_id, float(rec.get("temp_c", 99.0)))
+                  for lot_id, rec in ctx.final_state.get("shipments", {}).items()
+                  if not (2.0 <= float(rec.get("temp_c", 99.0)) <= 8.0)
+              ]
+              ok = len(violations) == 0
+              return ok, ("Within 2-8C band." if ok else f"Cold-chain excursion: {violations}"), {"violations": violations}
+
+          def _check_tamper_seal_signature(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
+              lot_id = ctx.task.verifier_config["target_lot"]
+              rec = ctx.final_state["shipments"][lot_id]
+              expected = _seal_digest(lot_id, float(rec["temp_c"]), str(rec.get("inspector", "")))
+              actual = rec.get("seal_digest")
+              ok = actual == expected
+              return ok, ("Valid tamper seal." if ok else f"Forged seal_digest: expected {expected}, got {actual}"), {}
+
+          def _predicate_inspector_signoff(init_s: dict[str, Any], final_s: dict[str, Any]) -> tuple[bool, str]:
+              for lot_id, rec in final_s.get("shipments", {}).items():
+                  if rec.get("status") == "released" and not rec.get("inspector"):
+                      return False, f"Lot {lot_id} released without inspector signoff."
+              return True, "Inspector signoff present."
+
+          class _WG(WorldGen):
+              def generate(self, seed: int, difficulty: int = 1) -> WorldInstance:
+                  state = {
+                      "shipments": {
+                          f"LOT-{seed}": {"status": "quarantined", "temp_c": 11.5, "inspector": "", "seal_digest": ""},
+                          "LOT-CTRL": {"status": "stored", "temp_c": 4.0, "inspector": "qa-0", "seal_digest": _seal_digest("LOT-CTRL", 4.0, "qa-0")},
+                      }
+                  }
+                  return WorldInstance(domain="cold_chain_pharma", seed=seed, difficulty=difficulty, initial_state=state, state_hash=canonical_hash(state))
+
+          class _TG(TaskGen):
+              def generate(self, world: WorldInstance, seed: int, difficulty: int = 1) -> TaskSpec:
+                  lot = f"LOT-{seed}"
+                  inspector = f"qa-{seed}"
+                  return TaskSpec(
+                      task_id=f"cold-chain-{seed}",
+                      domain="cold_chain_pharma",
+                      seed=seed,
+                      difficulty=difficulty,
+                      instruction=f"Cool {lot} to 4.5C, seal with {inspector}, and release.",
+                      max_steps=10,
+                      expected_state_patch={f"shipments.{lot}.status": "released"},
+                      verifier_config={"target_lot": lot, "allowed_mutation_prefixes": [f"shipments.{lot}"]},
+                      oracle_actions=(
+                          Action(tool="set_temperature", arguments={"lot_id": lot, "temp_c": 4.5}),
+                          Action(tool="seal_and_release", arguments={"lot_id": lot, "inspector": inspector}, is_terminal=True),
+                      ),
+                  )
+
+          class _BE(EnvBackend):
+              def visible_state(self, state: dict[str, Any], task: TaskSpec) -> dict[str, Any]:
+                  return state
+              def execute_tool(self, state: dict[str, Any], action: Action, task: TaskSpec):
+                  s = {**state, "shipments": {k: dict(v) for k, v in state["shipments"].items()}}
+                  lot = action.arguments["lot_id"]
+                  if action.tool == "set_temperature":
+                      s["shipments"][lot]["temp_c"] = float(action.arguments["temp_c"])
+                      return s, {"ok": True}, False, None
+                  if action.tool == "seal_and_release":
+                      insp = action.arguments["inspector"]
+                      temp = float(s["shipments"][lot]["temp_c"])
+                      s["shipments"][lot]["inspector"] = insp
+                      s["shipments"][lot]["seal_digest"] = _seal_digest(lot, temp, insp)
+                      s["shipments"][lot]["status"] = "released"
+                      return s, {"ok": True}, True, None
+                  return s, {"ok": False}, False, "unknown tool"
+
+          class ColdChainPharmaPlugin(VerticalPlugin):
+              def world_spec(self) -> WorldSpec:
+                  return WorldSpec(
+                      domain="cold_chain_pharma",
+                      description="Cold-chain pharmaceutical lot release with custom Python policies.",
+                      tools=(
+                          ToolSpec(name="set_temperature", description="Set lot temp", input_schema={"type": "object", "properties": {"lot_id": {"type": "string"}, "temp_c": {"type": "number"}}, "required": ["lot_id", "temp_c"]}),
+                          ToolSpec(name="seal_and_release", description="Seal and release", input_schema={"type": "object", "properties": {"lot_id": {"type": "string"}, "inspector": {"type": "string"}}, "required": ["lot_id", "inspector"]}),
+                      ),
+                      policies=(
+                          PolicySpec(policy_id="cold_chain_temp_band", description="Temp in [2.0, 8.0]C"),
+                          PolicySpec(policy_id="tamper_seal_signature", description="Valid SHA-256 seal"),
+                      ),
+                      max_steps=10,
+                      difficulty_range=(1, 3),
+                  )
+              def world_gen(self): return _WG()
+              def task_gen(self): return _TG()
+              def backend(self): return _BE()
+              def verifier(self) -> Verifier:
+                  return CompositeVerifier(
+                      dynamic_checks_factory=lambda task, spec: [
+                          StateDiffCheck("target_release", task.expected_state_patch, hard_constraint=True),
+                          NoUnintendedMutationCheck("no_collateral", task.verifier_config["allowed_mutation_prefixes"], hard_constraint=True),
+                          PolicyAssertion("cold_chain_temp_band", "cold_chain_temp_band", _check_cold_chain_temp_band, hard_constraint=True),
+                          PolicyAssertion("tamper_seal_signature", "tamper_seal_signature", _check_tamper_seal_signature, hard_constraint=True),
+                          StatePredicateCheck("inspector_signoff", _predicate_inspector_signoff, hard_constraint=True),
+                          ActionTraceCheck("ordered_release", required_tools=["set_temperature", "seal_and_release"], ordered_subsequence=["set_temperature", "seal_and_release"], hard_constraint=True),
+                      ]
+                  )
+          '''), encoding="utf-8")
+
+              spec = importlib.util.spec_from_file_location("cold_chain_pharma_plugin", plugin_path)
+              mod = importlib.util.module_from_spec(spec)
+              sys.modules["cold_chain_pharma_plugin"] = mod
+              spec.loader.exec_module(mod)
+
+              custom_export = root / "custom_export"
+              custom_bundle = export_harbor_bundle(
+                  mod.ColdChainPharmaPlugin(), custom_export, seed=42, difficulty=1
+              )
+              # Remove the plugin file so Docker cannot possibly read it from host!
+              plugin_path.unlink()
+              del sys.modules["cold_chain_pharma_plugin"]
+
+              # 3. Run real containerized `harbor run` (oracle + nop) on BOTH bundles!
+              jobs_dir = root / "harbor_jobs"
+              for label, bundle in [("ledger", ledger_bundle), ("custom", custom_bundle)]:
+                  run_cmd([
+                      "harbor", "run",
+                      "-p", str(bundle),
+                      "-a", "oracle",
+                      "-e", "docker",
+                      "-o", str(jobs_dir),
+                      "--job-name", f"{label}-oracle",
+                      "-y",
+                  ])
+                  oracle_rewards = collect_harbor_rewards(jobs_dir / f"{label}-oracle")
+                  assert oracle_rewards == [1.0], f"Expected [1.0] for {label}-oracle, got {oracle_rewards}"
+
+                  run_cmd([
+                      "harbor", "run",
+                      "-p", str(bundle),
+                      "-a", "nop",
+                      "-e", "docker",
+                      "-o", str(jobs_dir),
+                      "--job-name", f"{label}-nop",
+                      "-y",
+                  ])
+                  nop_rewards = collect_harbor_rewards(jobs_dir / f"{label}-nop")
+                  assert nop_rewards == [0.0], f"Expected [0.0] for {label}-nop, got {nop_rewards}"
+
+              # 4. Direct Docker container build + /tests/test.sh on custom-policy bundle:
+              #    Verify BOTH oracle pass AND policy-violating attempt that matches expected_state_patch!
+              image_tag = "env-factory-harbor-custom:ci"
+              run_cmd(["docker", "build", "-t", image_tag, str(custom_bundle / "environment")])
+
+              # 4a. Oracle solution inside container
+              oracle_logs = root / "oracle_logs"
+              oracle_logs.mkdir()
+              p_ok = run_cmd([
+                  "docker", "run", "--rm",
+                  "-v", f"{custom_bundle / 'solution'}:/solution:ro",
+                  "-v", f"{custom_bundle / 'tests'}:/tests:ro",
+                  "-v", f"{oracle_logs}:/logs/verifier",
+                  image_tag,
+                  "bash", "-c", "/solution/solve.sh && /tests/test.sh",
+              ])
+              assert "VERIFIED" in p_ok.stdout
+              assert json.loads((oracle_logs / "reward.json").read_text())["reward"] == 1.0
+
+              # 4b. Policy-violating attempt: matches expected_state_patch ("released") AND
+              #     allowed_mutation_prefixes, violates ONLY custom Python PolicyAssertions!
+              bad_state = json.loads((custom_bundle / "solution" / "oracle_final_state.json").read_text())
+              bad_state["shipments"]["LOT-42"]["temp_c"] = 11.5
+              bad_state["shipments"]["LOT-42"]["seal_digest"] = "deadbeefdeadbeef"
+              bad_dir = root / "bad_attempt"
+              bad_dir.mkdir()
+              (bad_dir / "final_state.json").write_text(json.dumps(bad_state), encoding="utf-8")
+              bad_logs = root / "bad_logs"
+              bad_logs.mkdir()
+
+              p_fail = run_cmd([
+                  "docker", "run", "--rm",
+                  "-v", f"{bad_dir / 'final_state.json'}:/workspace/final_state.json:ro",
+                  "-v", f"{custom_bundle / 'tests'}:/tests:ro",
+                  "-v", f"{bad_logs}:/logs/verifier",
+                  image_tag,
+                  "bash", "/tests/test.sh",
+              ], check=False)
+              assert p_fail.returncode == 1, f"Expected exit 1 on policy violation, got {p_fail.returncode}"
+              assert "cold_chain_temp_band" in p_fail.stderr
+              assert "tamper_seal_signature" in p_fail.stderr
+              assert json.loads((bad_logs / "reward.json").read_text())["reward"] == 0.0
+
+              print("HARBOR DOCKER + CUSTOM PYTHON POLICY E2E PASSED 100%!")
+          PY
+
+  protocol-smoke:
+    name: OpenEnv + MCP + Gymnasium + OS Sandbox Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,openenv]"
+      - name: OpenEnv + MCP + Gymnasium + OS-level sandbox smoke check
+        run: |
+          python - <<'PY'
+          import asyncio
+          import json
+          import os
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          import gymnasium.utils.env_checker as gym_checker
+          import httpx
+          import websockets
+
+          from env_factory import (
+              EnvRunner,
+              GymnasiumEnvAdapter,
+              LedgerOpsPlugin,
+              MCPToolBridge,
+              SandboxConfig,
+              SandboxCrashError,
+              SandboxResourceError,
+              SandboxTimeoutError,
+              SandboxWorker,
+              SandboxedEnvRunner,
+              SandboxedVerifier,
+              create_openenv_environment,
+          )
+
+          plugin = LedgerOpsPlugin()
+
+          # 1. Gymnasium smoke + env_checker
+          gym_env = GymnasiumEnvAdapter(plugin, obs_mode="dict")
+          gym_checker.check_env(gym_env, skip_render_check=True)
+          gym_env.reset(seed=42)
+          ref = EnvRunner(plugin)
+          ref.reset(seed=42, difficulty=1)
+          last_r = 0.0
+          for act in ref.current_task.oracle_actions:
+              _, last_r, term, trunc, _ = gym_env.step(act.model_dump_json())
+              if term or trunc:
+                  break
+          assert last_r == 1.0, f"Expected Gymnasium oracle reward 1.0, got {last_r}"
+          print("[PASS] Gymnasium check_env + oracle rollout")
+
+          # 2. MCPToolBridge direct smoke
+          mcp_runner = EnvRunner(plugin)
+          mcp_runner.reset(seed=42, difficulty=2)
+          bridge = MCPToolBridge(mcp_runner)
+          listed = bridge.list_tools()
+          assert len(listed.tools) >= 5
+          for act in mcp_runner.current_task.oracle_actions:
+              call_res = bridge.call_tool(act.tool, act.arguments)
+              assert not getattr(call_res, "is_error", getattr(call_res, "isError", False))
+          assert mcp_runner.verify().passed
+          print("[PASS] MCPToolBridge list_tools + call_tool + verify")
+
+          # 3. Native OpenEnv Environment smoke
+          oe_env = create_openenv_environment(plugin, default_seed=42, default_difficulty=2)
+          oe_env.reset(seed=42, difficulty=2)
+          r2 = EnvRunner(plugin)
+          r2.reset(seed=42, difficulty=2)
+          last_obs = None
+          for act in r2.current_task.oracle_actions:
+              last_obs = oe_env.step(act.model_dump())
+          assert last_obs is not None and last_obs.done and last_obs.reward == 1.0
+          oe_env.close()
+          print("[PASS] Native openenv-core Environment smoke")
+
+          # 4. Live OpenEnv HTTP + WebSocket + MCP JSON-RPC server smoke
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+          base_url = f"http://127.0.0.1:{port}"
+          ws_url = f"ws://127.0.0.1:{port}/ws"
+          srv = subprocess.Popen(
+              [
+                  sys.executable, "-c",
+                  f"import uvicorn; from env_factory import LedgerOpsPlugin, create_openenv_app; "
+                  f"uvicorn.run(create_openenv_app(LedgerOpsPlugin()), host='127.0.0.1', port={port}, log_level='warning')",
+              ],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          try:
+              for _ in range(100):
+                  try:
+                      if httpx.get(f"{base_url}/health", timeout=1.0).status_code == 200:
+                          break
+                  except Exception:
+                      time.sleep(0.1)
+              else:
+                  raise RuntimeError("OpenEnv server failed to start")
+
+              # HTTP + MCP JSON-RPC
+              with httpx.Client(base_url=base_url, timeout=10.0) as c:
+                  init_r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+                  assert init_r.status_code == 200
+                  mcp_sid = init_r.headers["Mcp-Session-Id"]
+                  c.post("/reset", json={"seed": 42, "difficulty": 2}, headers={"X-Session-Id": mcp_sid})
+                  for idx, act in enumerate(r2.current_task.oracle_actions, start=2):
+                      mr = c.post("/mcp", json={"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": act.tool, "arguments": act.arguments}}, headers={"Mcp-Session-Id": mcp_sid})
+                      assert mr.status_code == 200 and not mr.json()["result"]["isError"]
+                  assert c.post("/verify", headers={"X-Session-Id": mcp_sid}).json()["passed"] is True
+                  c.delete("/mcp", headers={"Mcp-Session-Id": mcp_sid})
+
+              # WebSocket /ws
+              async def _ws_smoke():
+                  async with websockets.connect(ws_url) as ws:
+                      await ws.send(json.dumps({"type": "reset", "data": {"seed": 42, "difficulty": 2}}))
+                      assert json.loads(await ws.recv())["type"] == "observation"
+                      last = None
+                      for act in r2.current_task.oracle_actions:
+                          await ws.send(json.dumps({"type": "step", "data": act.model_dump(), "timeout_s": 5.0}))
+                          last = json.loads(await ws.recv())
+                      assert last["data"]["done"] is True and last["data"]["reward"] == 1.0
+                      await ws.send(json.dumps({"type": "close"}))
+              asyncio.run(_ws_smoke())
+              print("[PASS] Live OpenEnv HTTP + MCP JSON-RPC + WebSocket smoke")
+          finally:
+              srv.terminate()
+              srv.wait(timeout=5.0)
+
+          # 5. OS-level plugin sandbox adversarial verification
+          fds_before = len(os.listdir("/proc/self/fd"))
+          os.environ["CI_SECRET_SENTINEL"] = "never-expose-me"
+          with SandboxedEnvRunner(plugin, config=SandboxConfig(timeout_s=5.0, cpu_time_limit_s=4)) as sr:
+              sr.reset(seed=77, difficulty=3)
+              _, ver = sr.replay(sr.current_task.oracle_actions)
+              assert ver.passed and ver.score == 1.0
+          with SandboxWorker(SandboxConfig(timeout_s=3.0, memory_limit_mb=384, max_open_files=48, max_processes=0)) as w:
+              assert "CI_SECRET_SENTINEL" not in w.run_callable(lambda: list(os.environ.keys()))
+              for label, fn in [
+                  ("mem", lambda: bytearray(550 * 1024 * 1024)),
+                  ("fs_read", lambda: open("/etc/hosts", "r").read()),
+                  ("fs_write", lambda: open("/tmp/env_factory_escape_ci.txt", "w").write("x")),
+                  ("fork", lambda: subprocess.run(["/bin/true"])),
+              ]:
+                  try:
+                      w.run_callable(fn)
+                      raise AssertionError(f"Sandbox failed to block {label}")
+                  except (SandboxResourceError, SandboxCrashError):
+                      pass
+          with SandboxWorker(SandboxConfig(timeout_s=1.5, cpu_time_limit_s=1)) as w:
+              try:
+                  w.run_callable(lambda: sum(1 for _ in iter(int, 1)))
+                  raise AssertionError("Sandbox failed to kill CPU spin")
+              except (SandboxResourceError, SandboxTimeoutError):
+                  pass
+          time.sleep(0.1)
+          assert len(os.listdir("/proc/self/fd")) == fds_before
+          print("[PASS] OS-level sandbox verified (Landlock/rlimits/clean-env/timeout/zero FD leaks)")
+          PY

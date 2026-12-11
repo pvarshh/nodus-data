@@ -2,16 +2,48 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import re
+import shutil
+import sys
+import threading
+import types
 from pathlib import Path
 from typing import Any
 
-from env_factory.core.plugin import VerticalPlugin
+import cloudpickle
+
+import env_factory
+from env_factory.core.plugin import Verifier, VerticalPlugin
 from env_factory.core.runner import EnvRunner
 from env_factory.core.state import canonical_hash, compute_state_diff
+from env_factory.core.types import TaskSpec, WorldSpec
+from env_factory.verifier.base import CompositeVerifier
 
 _SAFE_TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+_CLOUDPICKLE_LOCK = threading.Lock()
+
+# Modules that are part of the bundled/installed minimal verifier runtime or stdlib/third-party
+# dependencies and therefore should NOT be pickled by value.
+_RUNTIME_MODULE_PREFIXES = (
+    "env_factory.core",
+    "env_factory.verifier",
+)
+_STDLIB_AND_DEPS_ROOTS: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
+    {
+        "builtins",
+        "pydantic",
+        "pydantic_core",
+        "jsonschema",
+        "cloudpickle",
+        "typing_extensions",
+        "referencing",
+        "attrs",
+        "annotated_types",
+    }
+)
 
 
 def _extract_allowed_mutation_prefixes(verifier_config: dict[str, Any]) -> list[str]:
@@ -23,14 +55,245 @@ def _extract_allowed_mutation_prefixes(verifier_config: dict[str, Any]) -> list[
     return []
 
 
+def _is_runtime_or_external_dep_module(mod_name: str) -> bool:
+    if not mod_name or mod_name == "__main__":
+        return False
+    if mod_name == "env_factory":
+        return True
+    if any(mod_name == p or mod_name.startswith(f"{p}.") for p in _RUNTIME_MODULE_PREFIXES):
+        return True
+    root = mod_name.split(".")[0]
+    if root.startswith("_"):
+        return True
+    if root in _STDLIB_AND_DEPS_ROOTS:
+        return True
+    return False
+
+
+def _discover_user_modules(root_obj: Any) -> list[types.ModuleType]:
+    """Walk a verifier object to find all plugin/user modules that must be pickled by value."""
+    visited: set[int] = set()
+    found_names: set[str] = set()
+
+    def _record_module_name(mod_name: str | None) -> None:
+        if not mod_name or _is_runtime_or_external_dep_module(mod_name):
+            return
+        if mod_name in sys.modules:
+            found_names.add(mod_name)
+
+    def _walk(item: Any, depth: int = 0) -> None:
+        if depth > 40 or item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
+            return
+        oid = id(item)
+        if oid in visited:
+            return
+        visited.add(oid)
+
+        if inspect.ismodule(item):
+            _record_module_name(getattr(item, "__name__", None))
+            return
+
+        if isinstance(item, functools.partial):
+            _walk(item.func, depth + 1)
+            for a in item.args:
+                _walk(a, depth + 1)
+            for v in (item.keywords or {}).values():
+                _walk(v, depth + 1)
+            return
+
+        if isinstance(item, (list, tuple, set, frozenset)):
+            for elem in item:
+                _walk(elem, depth + 1)
+            return
+
+        if isinstance(item, dict):
+            for v in item.values():
+                _walk(v, depth + 1)
+            return
+
+        if inspect.isclass(item):
+            mod_name = getattr(item, "__module__", None)
+            _record_module_name(mod_name)
+            if mod_name and _is_runtime_or_external_dep_module(mod_name):
+                return
+            for base in item.__mro__[1:]:
+                if base is object:
+                    continue
+                _walk(base, depth + 1)
+            for member in item.__dict__.values():
+                if isinstance(member, (staticmethod, classmethod)):
+                    _walk(member.__func__, depth + 1)
+                elif isinstance(member, property):
+                    _walk(member.fget, depth + 1)
+                elif inspect.isfunction(member) or inspect.isclass(member) or inspect.ismodule(member):
+                    _walk(member, depth + 1)
+            return
+
+        if inspect.isfunction(item) or inspect.ismethod(item):
+            target = item.__func__ if inspect.ismethod(item) else item
+            mod_name = getattr(target, "__module__", None)
+            _record_module_name(mod_name)
+            if mod_name and _is_runtime_or_external_dep_module(mod_name):
+                return
+            if target.__closure__:
+                for cell in target.__closure__:
+                    try:
+                        _walk(cell.cell_contents, depth + 1)
+                    except ValueError:
+                        continue
+            if target.__defaults__:
+                for dval in target.__defaults__:
+                    _walk(dval, depth + 1)
+            if target.__kwdefaults__:
+                for dval in target.__kwdefaults__.values():
+                    _walk(dval, depth + 1)
+            fn_globals = getattr(target, "__globals__", {})
+            code_obj = getattr(target, "__code__", None)
+            if code_obj is not None and fn_globals:
+                for gname in code_obj.co_names:
+                    if gname in fn_globals:
+                        _walk(fn_globals[gname], depth + 1)
+            return
+
+        if inspect.isbuiltin(item) or inspect.isroutine(item):
+            return
+
+        cls = item.__class__
+        _walk(cls, depth + 1)
+        try:
+            inst_dict = vars(item)
+        except TypeError:
+            inst_dict = {}
+        for attr_val in inst_dict.values():
+            _walk(attr_val, depth + 1)
+        for base in cls.__mro__:
+            slots = base.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for slot_name in slot_names:
+                if slot_name in {"__dict__", "__weakref__"}:
+                    continue
+                try:
+                    _walk(getattr(item, slot_name), depth + 1)
+                except AttributeError:
+                    continue
+
+    _walk(root_obj)
+    return [
+        sys.modules[name]
+        for name in sorted(found_names)
+        if isinstance(sys.modules.get(name), types.ModuleType)
+    ]
+
+
+def _materialize_verifier_for_task(
+    verifier: Verifier,
+    task: TaskSpec,
+    world_spec: WorldSpec,
+) -> Verifier:
+    """Resolve dynamic checks on CompositeVerifier so exported bundles hold exact task checks."""
+    if isinstance(verifier, CompositeVerifier):
+        dynamic = (
+            tuple(verifier._dynamic_factory(task, world_spec))
+            if verifier._dynamic_factory is not None
+            else ()
+        )
+        all_checks = verifier._static_checks + dynamic
+        if all_checks:
+            return CompositeVerifier(
+                checks=all_checks,
+                dynamic_checks_factory=None,
+                pass_threshold=verifier._pass_threshold,
+                zero_score_on_hard_fail=verifier._zero_score_on_hard_fail,
+                require_state_or_policy_check=verifier._require_state_or_policy_check,
+            )
+    return verifier
+
+
+def _serialize_verifier_bundle(verifier: Verifier) -> bytes:
+    """Serialize any arbitrary Verifier (including external plugin modules) cleanly by value."""
+    user_modules = _discover_user_modules(verifier)
+    with _CLOUDPICKLE_LOCK:
+        newly_registered: list[types.ModuleType] = []
+        try:
+            before_fn = getattr(cloudpickle, "list_registry_pickle_by_value", None)
+            already = set(before_fn()) if callable(before_fn) else set()
+            for mod in user_modules:
+                if mod.__name__ not in already:
+                    cloudpickle.register_pickle_by_value(mod)
+                    newly_registered.append(mod)
+            return cloudpickle.dumps(verifier)
+        finally:
+            for mod in reversed(newly_registered):
+                try:
+                    cloudpickle.unregister_pickle_by_value(mod)
+                except Exception:
+                    pass
+
+
+def _bundle_minimal_verifier_runtime(tests_dir: Path) -> None:
+    """Copy minimal pure-Python env_factory core+verifier runtime into tests/_verifier_bundle/."""
+    pkg_root = Path(env_factory.__file__).resolve().parent
+    dest_pkg = tests_dir / "_verifier_bundle" / "env_factory"
+    (dest_pkg / "core").mkdir(parents=True, exist_ok=True)
+    (dest_pkg / "verifier").mkdir(parents=True, exist_ok=True)
+
+    # Lightweight __init__.py stubs that avoid importing fastapi/mcp/gymnasium in slim containers.
+    (dest_pkg / "__init__.py").write_text(
+        '"""Minimal standalone verifier runtime bundled for Harbor verification."""\n',
+        encoding="utf-8",
+    )
+    (dest_pkg / "core" / "__init__.py").write_text(
+        "from env_factory.core.plugin import Verifier\n"
+        "from env_factory.core.state import StateDiff, canonical_hash, compute_state_diff, get_by_dotted_path, strict_equal\n"
+        "from env_factory.core.types import Action, CheckEvidence, Observation, StepRecord, TaskSpec, VerificationResult, WorldSpec\n",
+        encoding="utf-8",
+    )
+    (dest_pkg / "verifier" / "__init__.py").write_text(
+        "from env_factory.verifier.base import CompositeVerifier, DeterministicCheck, VerifyContext\n"
+        "from env_factory.verifier.checks import (\n"
+        "    ActionTraceCheck,\n"
+        "    NoUnintendedMutationCheck,\n"
+        "    PolicyAssertion,\n"
+        "    StateDiffCheck,\n"
+        "    StatePredicateCheck,\n"
+        "    StepBudgetCheck,\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    for rel in (
+        Path("core") / "types.py",
+        Path("core") / "state.py",
+        Path("core") / "plugin.py",
+        Path("verifier") / "base.py",
+        Path("verifier") / "checks.py",
+    ):
+        src = pkg_root / rel
+        dst = dest_pkg / rel
+        shutil.copy2(src, dst)
+
+
 def export_harbor_bundle(
     plugin: VerticalPlugin,
     output_dir: str | Path,
     *,
     seed: int,
     difficulty: int = 1,
+    base_image: str | None = None,
 ) -> Path:
-    """Write a Harbor-format task directory (task.toml, instruction.md, environment/, solution/, tests/)."""
+    """Write a self-contained Harbor-format task directory with Dockerfile and bundled custom verifier.
+
+    Bundle layout:
+      - task.toml (Harbor schema v1.4 with artifacts and separate verifier config)
+      - instruction.md
+      - environment/Dockerfile, initial_state.json, world_spec.json
+      - solution/solve.sh, oracle.json, oracle_final_state.json, oracle_trace.json
+      - tests/test.sh, verify.py, initial_state.json, expected_state_patch.json,
+        task_spec.json, world_spec.json, verifier_spec.json, verifier_bundle.pkl,
+        _verifier_bundle/env_factory/...
+    """
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise TypeError(f"seed must be an int, got {type(seed).__name__}")
     if isinstance(difficulty, bool) or not isinstance(difficulty, int):
@@ -54,15 +317,18 @@ def export_harbor_bundle(
     (root / "solution").mkdir(parents=True, exist_ok=True)
     (root / "tests").mkdir(parents=True, exist_ok=True)
 
-    # Optionally replay oracle on an isolated runner to capture oracle reference diff / final state.
+    # Optionally replay oracle on an isolated runner to capture oracle reference diff / final state / trace.
     oracle_final_state: dict[str, Any] | None = None
     oracle_expected_diff: dict[str, Any] = {}
+    oracle_trace_steps: list[dict[str, Any]] | None = None
     if task.oracle_actions:
         oracle_runner = runner.clone()
         try:
             _, oracle_ver = oracle_runner.replay(task.oracle_actions)
             if oracle_ver.passed:
                 oracle_final_state = oracle_runner.state
+                oracle_trace = oracle_runner.trace()
+                oracle_trace_steps = [s.model_dump(mode="json") for s in oracle_trace.steps]
                 diff = compute_state_diff(world.initial_state, oracle_final_state)
                 oracle_expected_diff = {
                     c.path: c.after for c in diff.changes if c.kind in ("added", "modified")
@@ -70,11 +336,16 @@ def export_harbor_bundle(
         except Exception:
             oracle_final_state = None
             oracle_expected_diff = {}
+            oracle_trace_steps = None
 
     effective_max_steps = min(task.max_steps, spec.max_steps)
     initial_hash = canonical_hash(world.initial_state)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    resolved_base_image = base_image or f"python:{py_ver}-slim"
+
     task_toml = (
-        'schema_version = "1.4"\n\n'
+        'schema_version = "1.4"\n'
+        'artifacts = ["/workspace/final_state.json"]\n\n'
         "[metadata]\n"
         f"task_id = {json.dumps(task.task_id)}\n"
         f"domain = {json.dumps(spec.domain)}\n"
@@ -98,18 +369,35 @@ def export_harbor_bundle(
     (root / "instruction.md").write_text(instruction_md, encoding="utf-8")
 
     initial_state_json = json.dumps(world.initial_state, indent=2, sort_keys=True, allow_nan=False)
+    world_spec_json = json.dumps(spec.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False)
+    task_spec_json = json.dumps(task.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False)
+
     (root / "environment" / "initial_state.json").write_text(initial_state_json, encoding="utf-8")
-    (root / "environment" / "world_spec.json").write_text(
-        json.dumps(spec.model_dump(), indent=2, sort_keys=True, allow_nan=False),
-        encoding="utf-8",
+    (root / "environment" / "world_spec.json").write_text(world_spec_json, encoding="utf-8")
+
+    dockerfile = (
+        f"FROM {resolved_base_image}\n\n"
+        "WORKDIR /workspace\n\n"
+        'RUN pip install --no-cache-dir "pydantic>=2.0" "jsonschema>=4.20" "cloudpickle>=3.0"\n\n'
+        "COPY initial_state.json /workspace/initial_state.json\n"
+        "COPY initial_state.json /workspace/final_state.json\n"
+        "COPY world_spec.json /workspace/world_spec.json\n\n"
+        'CMD ["bash"]\n'
     )
+    (root / "environment" / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+
     (root / "solution" / "oracle.json").write_text(
-        json.dumps([a.model_dump() for a in task.oracle_actions], indent=2, sort_keys=True, allow_nan=False),
+        json.dumps([a.model_dump(mode="json") for a in task.oracle_actions], indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
     if oracle_final_state is not None:
         (root / "solution" / "oracle_final_state.json").write_text(
             json.dumps(oracle_final_state, indent=2, sort_keys=True, allow_nan=False),
+            encoding="utf-8",
+        )
+    if oracle_trace_steps is not None:
+        (root / "solution" / "oracle_trace.json").write_text(
+            json.dumps({"steps": oracle_trace_steps}, indent=2, sort_keys=True, allow_nan=False),
             encoding="utf-8",
         )
 
@@ -129,9 +417,18 @@ exit 1
     solve_sh_path.write_text(solve_sh, encoding="utf-8")
     solve_sh_path.chmod(0o755)
 
-    # Keep a self-contained copy of initial_state.json in tests/ so separate verifier containers
-    # (which only receive tests/ at /tests) can always check initial vs final state and diffs.
-    (root / "tests" / "initial_state.json").write_text(initial_state_json, encoding="utf-8")
+    # Self-contained copies of initial_state, task_spec, world_spec, and bundled Python verifier
+    # in tests/ so separate verifier containers (which only receive tests/ at /tests) execute
+    # every arbitrary custom Python policy and verifier check cleanly.
+    tests_dir = root / "tests"
+    (tests_dir / "initial_state.json").write_text(initial_state_json, encoding="utf-8")
+    (tests_dir / "world_spec.json").write_text(world_spec_json, encoding="utf-8")
+    (tests_dir / "task_spec.json").write_text(task_spec_json, encoding="utf-8")
+
+    materialized_verifier = _materialize_verifier_for_task(plugin.verifier(), task, spec)
+    verifier_bundle_bytes = _serialize_verifier_bundle(materialized_verifier)
+    (tests_dir / "verifier_bundle.pkl").write_bytes(verifier_bundle_bytes)
+    _bundle_minimal_verifier_runtime(tests_dir)
 
     allowed_prefixes = _extract_allowed_mutation_prefixes(task.verifier_config)
     verifier_spec = {
@@ -143,10 +440,13 @@ exit 1
         "initial_state_hash": initial_hash,
         "allowed_mutation_prefixes": allowed_prefixes,
         "verifier_config": task.verifier_config,
-        "policies": [p.model_dump() for p in spec.policies],
+        "policies": [p.model_dump(mode="json") for p in spec.policies],
         "expected_final_diff": oracle_expected_diff if not task.expected_state_patch else {},
+        "verifier_bundle": "verifier_bundle.pkl",
+        "verifier_type": type(materialized_verifier).__name__,
+        "python_version": py_ver,
     }
-    (root / "tests" / "verifier_spec.json").write_text(
+    (tests_dir / "verifier_spec.json").write_text(
         json.dumps(verifier_spec, indent=2, sort_keys=True, default=str, allow_nan=False),
         encoding="utf-8",
     )
@@ -230,43 +530,191 @@ def _changed_leaf_paths(before: Any, after: Any, prefix: str = "") -> set[str]:
     return changed
 
 
-def _check_domain_policies(
-    initial: dict[str, Any] | None,
-    actual: dict[str, Any],
+def _ensure_verifier_runtime_on_path(tests_dir: Path) -> None:
+    try:
+        import env_factory.verifier.base  # noqa: F401
+        return
+    except ImportError:
+        pass
+    bundled = tests_dir / "_verifier_bundle"
+    if bundled.is_dir():
+        bundled_str = str(bundled)
+        if bundled_str not in sys.path:
+            sys.path.insert(0, bundled_str)
+
+
+def _load_trace_records(
+    trace_path: Path,
     vspec: dict[str, Any],
-) -> list[str]:
+    *,
+    action_cls: Any,
+    observation_cls: Any,
+    step_record_cls: Any,
+) -> tuple[tuple[Any, ...], list[str]]:
     errors: list[str] = []
-    domain = vspec.get("domain")
-    vcfg = vspec.get("verifier_config") if isinstance(vspec.get("verifier_config"), dict) else {}
+    try:
+        raw = json.loads(trace_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+    except Exception as exc:
+        return (), [f"Could not load trace JSON: {exc}"]
 
-    # Ledger-ops policy assertions (conservation, non-negative balances, audit completeness).
-    if domain == "ledger_ops" and isinstance(actual.get("accounts"), dict):
-        final_accounts = actual["accounts"]
-        negatives = [
-            aid for aid, acct in final_accounts.items()
-            if isinstance(acct, dict) and isinstance(acct.get("balance"), (int, float)) and int(acct["balance"]) < 0
-        ]
-        if negatives:
-            errors.append(f"Policy violation: negative account balances {negatives}")
-        if initial is not None and isinstance(initial.get("accounts"), dict):
-            init_total = sum(int(a["balance"]) for a in initial["accounts"].values() if isinstance(a, dict) and "balance" in a)
-            final_total = sum(int(a["balance"]) for a in final_accounts.values() if isinstance(a, dict) and "balance" in a)
-            if init_total != final_total:
-                errors.append(f"Policy violation: money conservation failed ({init_total} != {final_total})")
-        audit_log = actual.get("audit_log") if isinstance(actual.get("audit_log"), dict) else {}
-        transfers = actual.get("transfers") if isinstance(actual.get("transfers"), dict) else {}
-        req_txs = vcfg.get("required_transfers") or []
-        missing_audits = [tx for tx in req_txs if tx not in audit_log]
-        unaudited = [tx for tx in sorted(transfers.keys()) if tx not in audit_log]
-        if missing_audits or unaudited:
-            errors.append(
-                f"Policy violation: incomplete audit_log (missing={missing_audits}, unaudited={unaudited})"
+    if isinstance(raw, dict) and isinstance(raw.get("steps"), list):
+        steps = raw["steps"]
+    elif isinstance(raw, list):
+        steps = raw
+    else:
+        return (), ["Trace JSON must be a list of steps or an object with a 'steps' list."]
+
+    max_steps = vspec.get("max_steps")
+    if isinstance(max_steps, int) and len(steps) > max_steps:
+        errors.append(f"Step budget exceeded: {len(steps)} > {max_steps}")
+
+    records: list[Any] = []
+    for idx, entry in enumerate(steps, start=1):
+        if not isinstance(entry, dict):
+            errors.append(f"Trace step {idx} must be a JSON object.")
+            continue
+        if "action" in entry and "observation" in entry:
+            try:
+                records.append(step_record_cls.model_validate(entry))
+                continue
+            except Exception as exc:
+                errors.append(f"Invalid StepRecord at step {idx}: {exc}")
+                continue
+        if isinstance(entry.get("action"), dict):
+            act_data = entry["action"]
+            tool_err = entry.get("tool_error")
+        elif isinstance(entry.get("tool"), str):
+            act_data = {
+                "tool": entry["tool"],
+                "arguments": entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {},
+                "thought": entry.get("thought"),
+                "is_terminal": bool(entry.get("is_terminal", False)),
+            }
+            tool_err = entry.get("tool_error")
+        else:
+            errors.append(f"Trace step {idx} missing 'tool' or 'action'.")
+            continue
+        try:
+            act = action_cls.model_validate(act_data)
+            obs = observation_cls(
+                step_index=idx,
+                message=f"Tool '{act.tool}' executed.",
+                tool_result=entry.get("tool_result") if isinstance(entry.get("tool_result"), dict) else None,
+                visible_state={},
+                available_tools=(),
+                done=bool(entry.get("terminated") or entry.get("truncated")),
+                error=tool_err,
             )
+            records.append(
+                step_record_cls(
+                    step_index=idx,
+                    action=act,
+                    observation=obs,
+                    reward=float(entry.get("reward", 0.0)),
+                    terminated=bool(entry.get("terminated", False)),
+                    truncated=bool(entry.get("truncated", False)),
+                    state_hash_before=str(entry.get("state_hash_before", "")),
+                    state_hash_after=str(entry.get("state_hash_after", "")),
+                    tool_error=tool_err,
+                )
+            )
+        except Exception as exc:
+            errors.append(f"Invalid simplified trace entry at step {idx}: {exc}")
 
-    return errors
+    return tuple(records), errors
 
 
-def _check_trace(trace_path: Path, vspec: dict[str, Any]) -> list[str]:
+def _run_bundled_verifier(
+    tests_dir: Path,
+    *,
+    initial: dict[str, Any],
+    actual: dict[str, Any],
+    trace_path: Path | None,
+    vspec: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    bundle_name = vspec.get("verifier_bundle", "verifier_bundle.pkl")
+    bundle_path = tests_dir / str(bundle_name)
+    task_spec_path = tests_dir / "task_spec.json"
+    world_spec_path = tests_dir / "world_spec.json"
+
+    if not bundle_path.exists():
+        return False, [f"Declared verifier bundle missing: {bundle_path}"]
+    if not task_spec_path.exists() or not world_spec_path.exists():
+        return False, ["Missing task_spec.json or world_spec.json required for bundled verifier."]
+
+    _ensure_verifier_runtime_on_path(tests_dir)
+    try:
+        import cloudpickle
+        from env_factory.core.types import Action, Observation, StepRecord, TaskSpec, WorldSpec
+        from env_factory.verifier.base import CompositeVerifier
+    except Exception as exc:
+        return False, [f"Could not import verifier runtime dependencies: {exc}"]
+
+    try:
+        task_obj = TaskSpec.model_validate(
+            json.loads(task_spec_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+        )
+        world_spec_obj = WorldSpec.model_validate(
+            json.loads(world_spec_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+        )
+        verifier = cloudpickle.loads(bundle_path.read_bytes())
+    except Exception as exc:
+        return False, [f"Could not deserialize bundled Python verifier: {exc}"]
+
+    trace_records: tuple[Any, ...] = ()
+    if trace_path is not None:
+        trace_records, trace_errors = _load_trace_records(
+            trace_path,
+            vspec,
+            action_cls=Action,
+            observation_cls=Observation,
+            step_record_cls=StepRecord,
+        )
+        if trace_errors:
+            return False, trace_errors
+
+    active_verifier = verifier
+    # When verify.py is invoked on final_state.json alone without --trace, skip only
+    # category=='action_trace' checks while still executing ALL state_diff, policy,
+    # predicate, budget, and custom Python checks.
+    if trace_path is None and isinstance(verifier, CompositeVerifier):
+        non_trace_checks = tuple(c for c in verifier._static_checks if c.category != "action_trace")
+        if not non_trace_checks:
+            return False, ["Bundled CompositeVerifier contains no state or policy checks."]
+        active_verifier = CompositeVerifier(
+            checks=non_trace_checks,
+            dynamic_checks_factory=None,
+            pass_threshold=verifier._pass_threshold,
+            zero_score_on_hard_fail=verifier._zero_score_on_hard_fail,
+            require_state_or_policy_check=verifier._require_state_or_policy_check,
+        )
+
+    try:
+        result = active_verifier.verify(
+            initial_state=initial,
+            final_state=actual,
+            trace=trace_records,
+            task=task_obj,
+            world_spec=world_spec_obj,
+        )
+    except Exception as exc:
+        return False, [f"Bundled Python verifier raised {type(exc).__name__}: {exc}"]
+
+    if not result.passed:
+        errs: list[str] = []
+        for chk in result.checks:
+            if not chk.passed:
+                errs.append(
+                    f"Check '{chk.check_id}' ({chk.category}, hard={chk.hard_constraint}) failed: {chk.message}"
+                )
+        if not errs:
+            errs.append(result.summary or "Bundled verifier returned passed=False.")
+        return False, errs
+
+    return True, []
+
+
+def _check_trace_fallback(trace_path: Path, vspec: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     try:
         raw = json.loads(trace_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
@@ -369,18 +817,25 @@ def main() -> int:
     if not isinstance(actual, dict):
         print("FAILED: actual state must be a JSON object.", file=sys.stderr)
         return 1
-
-    fallback_diff = vspec.get("expected_final_diff") if isinstance(vspec, dict) else None
-    target_checks = expected if expected else (fallback_diff if isinstance(fallback_diff, dict) else {})
-    if not target_checks:
-        print("FAILED: expected_state_patch.json must be a non-empty JSON object.", file=sys.stderr)
+    if initial is not None and not isinstance(initial, dict):
+        print("FAILED: initial_state.json must be a JSON object.", file=sys.stderr)
         return 1
 
     if initial is not None and _strict_equal(initial, actual):
         print("FAILED: final state is unchanged from initial_state.json.", file=sys.stderr)
         return 1
 
-    for dotted, val in target_checks.items():
+    if trace_path is not None and not trace_path.exists():
+        print(f"FAILED: trace file not found: {trace_path}", file=sys.stderr)
+        return 1
+
+    has_bundled_verifier = (
+        isinstance(vspec, dict)
+        and bool(vspec.get("verifier_bundle"))
+    ) or (tests_dir / "verifier_bundle.pkl").exists()
+
+    # Always validate expected_state_patch when non-empty.
+    for dotted, val in expected.items():
         if not isinstance(dotted, str) or not dotted:
             print(f"FAILED: invalid path key {dotted!r}", file=sys.stderr)
             return 1
@@ -392,7 +847,36 @@ def main() -> int:
             print(f"FAILED: {dotted}: expected {val!r}, got {cur!r}", file=sys.stderr)
             return 1
 
-    # Enforce NoUnintendedMutationCheck when allowed_mutation_prefixes are declared.
+    if has_bundled_verifier:
+        if initial is None:
+            print("FAILED: initial_state.json is required for bundled verifier.", file=sys.stderr)
+            return 1
+        ok, errs = _run_bundled_verifier(
+            tests_dir,
+            initial=initial,
+            actual=actual,
+            trace_path=trace_path,
+            vspec=vspec if isinstance(vspec, dict) else {},
+        )
+        if not ok:
+            for err in errs:
+                print(f"FAILED: {err}", file=sys.stderr)
+            return 1
+        print("VERIFIED")
+        return 0
+
+    # Legacy fallback (only when a bundle was exported without verifier_bundle.pkl).
+    fallback_diff = vspec.get("expected_final_diff") if isinstance(vspec, dict) else None
+    target_checks = expected if expected else (fallback_diff if isinstance(fallback_diff, dict) else {})
+    if not target_checks:
+        print("FAILED: expected_state_patch.json must be a non-empty JSON object.", file=sys.stderr)
+        return 1
+    for dotted, val in target_checks.items():
+        found, cur = _resolve_dotted_path(actual, dotted)
+        if not found or not _strict_equal(cur, val):
+            print(f"FAILED: {dotted}: expected {val!r}, got {cur!r}", file=sys.stderr)
+            return 1
+
     allowed_prefixes = vspec.get("allowed_mutation_prefixes") if isinstance(vspec, dict) else None
     if initial is not None and isinstance(allowed_prefixes, list) and allowed_prefixes:
         changed = _changed_leaf_paths(initial, actual)
@@ -404,19 +888,8 @@ def main() -> int:
             print(f"FAILED: unauthorized state mutations outside allowed prefixes: {violations}", file=sys.stderr)
             return 1
 
-    # Enforce domain policy invariants.
-    policy_errors = _check_domain_policies(initial, actual, vspec if isinstance(vspec, dict) else {})
-    if policy_errors:
-        for err in policy_errors:
-            print(f"FAILED: {err}", file=sys.stderr)
-        return 1
-
-    # Enforce optional trace invariants when a trace file is supplied.
     if trace_path is not None:
-        if not trace_path.exists():
-            print(f"FAILED: trace file not found: {trace_path}", file=sys.stderr)
-            return 1
-        trace_errors = _check_trace(trace_path, vspec if isinstance(vspec, dict) else {})
+        trace_errors = _check_trace_fallback(trace_path, vspec if isinstance(vspec, dict) else {})
         if trace_errors:
             for err in trace_errors:
                 print(f"FAILED: {err}", file=sys.stderr)
@@ -429,8 +902,8 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
-    (root / "tests" / "verify.py").write_text(verify_py, encoding="utf-8")
-    (root / "tests" / "expected_state_patch.json").write_text(
+    (tests_dir / "verify.py").write_text(verify_py, encoding="utf-8")
+    (tests_dir / "expected_state_patch.json").write_text(
         json.dumps(task.expected_state_patch, indent=2, sort_keys=True, allow_nan=False),
         encoding="utf-8",
     )
@@ -459,7 +932,7 @@ else
   exit "$rc"
 fi
 """
-    test_sh_path = root / "tests" / "test.sh"
+    test_sh_path = tests_dir / "test.sh"
     test_sh_path.write_text(test_sh, encoding="utf-8")
     test_sh_path.chmod(0o755)
     return root
