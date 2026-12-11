@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from env_factory.adapters.mcp_adapter import MCPToolBridge
@@ -277,6 +277,11 @@ class _JsonRpcRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     id: str | int | None = None
 
+    @field_validator("params", mode="before")
+    @classmethod
+    def _default_none_params(cls, v: Any) -> Any:
+        return {} if v is None else v
+
 
 class _MCPCallRequest(BaseModel):
     name: str = Field(..., min_length=1)
@@ -518,7 +523,9 @@ def _format_openenv_tools(static_mcp_tools: dict[str, Any]) -> list[dict[str, An
             {
                 "name": tool.get("name", ""),
                 "description": tool.get("description") or "",
-                "input_schema": copy.deepcopy(tool.get("inputSchema") or {}),
+                "input_schema": copy.deepcopy(
+                    tool.get("inputSchema") or tool.get("input_schema") or {}
+                ),
             }
         )
     return formatted
@@ -582,7 +589,7 @@ def create_openenv_app(
     spec = plugin.world_spec()
     min_difficulty, max_difficulty = spec.difficulty_range
     tool_map = spec.tool_map()
-    static_mcp_tools = MCPToolBridge(EnvRunner(plugin)).list_tools().model_dump(mode="json")
+    static_mcp_tools = MCPToolBridge(EnvRunner(plugin)).list_tools().model_dump(mode="json", by_alias=True, exclude_none=True)
     static_openenv_tools = _format_openenv_tools(static_mcp_tools)
     valid_mcp_tool_names = {t["name"] for t in static_mcp_tools.get("tools", [])}
 
@@ -897,19 +904,86 @@ def create_openenv_app(
         )
         return _serialize_step_response(res, session_id=sid, episode_id=ep_id)
 
+    _SUPPORTED_MCP_PROTOCOL_VERSIONS = (
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2026-07-28",
+    )
+
+    def _serialize_mcp_call_result(call_res: Any) -> dict[str, Any]:
+        res_dump = call_res.model_dump(mode="json", by_alias=True, exclude_none=True)
+        res_dump["data"] = res_dump.get("structuredContent")
+        return res_dump
+
     def _handle_jsonrpc_mcp(
         rpc_req: _JsonRpcRequest,
         *,
         ws_session_id: str | None = None,
         ws_slot: _SessionSlot | None = None,
-    ) -> dict[str, Any]:
+        http_session_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None, int]:
+        """Handle one MCP JSON-RPC 2.0 request/notification.
+
+        Returns:
+            (response_payload_or_None_for_notifications, issued_session_id_or_None, http_status)
+        """
         method = rpc_req.method
         req_id = rpc_req.id
         params = rpc_req.params
+        is_notification = ("id" not in rpc_req.model_fields_set) or (
+            req_id is None and method.startswith("notifications/")
+        )
+
+        if is_notification and method.startswith("notifications/"):
+            return None, None, 202
+
+        if method == "ping":
+            return _jsonrpc_success({}, req_id), None, 200
+
+        if method == "initialize":
+            client_version = params.get("protocolVersion")
+            if isinstance(client_version, str) and client_version in _SUPPORTED_MCP_PROTOCOL_VERSIONS:
+                negotiated_version = client_version
+            else:
+                negotiated_version = "2025-06-18"
+            issued_sid: str | None = None
+            if ws_slot is None:
+                if http_session_id is not None and _lookup_slot_optional(http_session_id) is not None:
+                    issued_sid = http_session_id
+                else:
+                    sid = uuid.uuid4().hex
+                    try:
+                        _get_or_create_slot(sid)
+                    except _SessionCapacityError as exc:
+                        return (
+                            _jsonrpc_error(
+                                -32000,
+                                str(exc),
+                                request_id=req_id,
+                                data={
+                                    "active_sessions": exc.active_sessions,
+                                    "max_sessions": exc.max_sessions,
+                                },
+                            ),
+                            None,
+                            503,
+                        )
+                    issued_sid = sid
+            init_result = {
+                "protocolVersion": negotiated_version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": spec.domain,
+                    "version": spec.version,
+                },
+            }
+            return _jsonrpc_success(init_result, req_id), issued_sid, 200
 
         if method == "openenv/session/create":
             if ws_slot is not None and ws_session_id is not None:
-                return _jsonrpc_success({"session_id": ws_session_id}, req_id)
+                return _jsonrpc_success({"session_id": ws_session_id}, req_id), None, 200
             seed_param = params.get("seed")
             diff_param = params.get("difficulty")
             ep_param = params.get("episode_id")
@@ -921,7 +995,7 @@ def create_openenv_app(
                         episode_id=ep_param,
                     )
                 except ValidationError as exc:
-                    return _jsonrpc_error(-32602, f"Invalid params: {exc}", request_id=req_id)
+                    return _jsonrpc_error(-32602, f"Invalid params: {exc}", request_id=req_id), None, 200
             else:
                 reset_req = None
 
@@ -929,54 +1003,74 @@ def create_openenv_app(
             try:
                 slot, created = _get_or_create_slot(sid)
             except _SessionCapacityError as exc:
-                return _jsonrpc_error(
-                    -32000,
-                    str(exc),
-                    request_id=req_id,
-                    data={
-                        "active_sessions": exc.active_sessions,
-                        "max_sessions": exc.max_sessions,
-                    },
+                return (
+                    _jsonrpc_error(
+                        -32000,
+                        str(exc),
+                        request_id=req_id,
+                        data={
+                            "active_sessions": exc.active_sessions,
+                            "max_sessions": exc.max_sessions,
+                        },
+                    ),
+                    None,
+                    200,
                 )
             if reset_req is not None:
                 try:
                     _execute_reset_on_slot(sid, slot, reset_req, created=created)
                 except (ValueError, TypeError, RuntimeError, ValidationError) as exc:
-                    return _jsonrpc_error(-32602, str(exc), request_id=req_id)
-            return _jsonrpc_success({"session_id": sid}, req_id)
+                    return _jsonrpc_error(-32602, str(exc), request_id=req_id), None, 200
+            return _jsonrpc_success({"session_id": sid}, req_id), sid, 200
 
         if method == "openenv/session/close":
             target_sid = params.get("session_id")
             if not isinstance(target_sid, str) or not target_sid.strip():
-                return _jsonrpc_error(
-                    -32602,
-                    "Invalid params - 'session_id' is required",
-                    request_id=req_id,
+                return (
+                    _jsonrpc_error(
+                        -32602,
+                        "Invalid params - 'session_id' is required",
+                        request_id=req_id,
+                    ),
+                    None,
+                    200,
                 )
             if ws_session_id is not None and target_sid == ws_session_id:
-                return _jsonrpc_error(
-                    -32600,
-                    "Cannot close active WebSocket-managed session via MCP method",
-                    request_id=req_id,
+                return (
+                    _jsonrpc_error(
+                        -32600,
+                        "Cannot close active WebSocket-managed session via MCP method",
+                        request_id=req_id,
+                    ),
+                    None,
+                    200,
                 )
             now = time.monotonic()
             with registry_lock:
                 _prune_expired_locked(now)
                 target_slot = sessions.get(target_sid)
                 if target_slot is None:
-                    return _jsonrpc_error(
-                        -32602,
-                        f"Unknown session_id: {target_sid}",
-                        request_id=req_id,
+                    return (
+                        _jsonrpc_error(
+                            -32602,
+                            f"Unknown session_id: {target_sid}",
+                            request_id=req_id,
+                        ),
+                        None,
+                        200,
                     )
                 if target_slot.pinned:
-                    return _jsonrpc_error(
-                        -32600,
-                        "Cannot close active WebSocket-managed session via MCP method",
-                        request_id=req_id,
+                    return (
+                        _jsonrpc_error(
+                            -32600,
+                            "Cannot close active WebSocket-managed session via MCP method",
+                            request_id=req_id,
+                        ),
+                        None,
+                        200,
                     )
                 sessions.pop(target_sid, None)
-            return _jsonrpc_success({"session_id": target_sid, "closed": True}, req_id)
+            return _jsonrpc_success({"session_id": target_sid, "closed": True}, req_id), None, 200
 
         requested_sid = params.get("session_id")
         if ws_slot is not None:
@@ -985,15 +1079,35 @@ def create_openenv_app(
             ephemeral = False
         elif requested_sid is not None:
             if not isinstance(requested_sid, str) or not requested_sid.strip():
-                return _jsonrpc_error(-32602, "Invalid session_id", request_id=req_id)
+                return _jsonrpc_error(-32602, "Invalid session_id", request_id=req_id), None, 200
             active_slot = _lookup_slot_optional(requested_sid)
             if active_slot is None:
-                return _jsonrpc_error(
-                    -32602,
-                    f"Unknown session_id: {requested_sid}",
-                    request_id=req_id,
+                return (
+                    _jsonrpc_error(
+                        -32602,
+                        f"Unknown session_id: {requested_sid}",
+                        request_id=req_id,
+                    ),
+                    None,
+                    200,
                 )
             active_sid = requested_sid
+            ephemeral = False
+        elif http_session_id is not None:
+            if not isinstance(http_session_id, str) or not http_session_id.strip():
+                return _jsonrpc_error(-32602, "Invalid Mcp-Session-Id header", request_id=req_id), None, 400
+            active_slot = _lookup_slot_optional(http_session_id)
+            if active_slot is None:
+                return (
+                    _jsonrpc_error(
+                        -32001,
+                        f"Unknown or expired MCP session: {http_session_id}",
+                        request_id=req_id,
+                    ),
+                    None,
+                    404,
+                )
+            active_sid = http_session_id
             ephemeral = False
         else:
             active_slot = None
@@ -1001,19 +1115,19 @@ def create_openenv_app(
             ephemeral = True
 
         if method == "tools/list":
-            return _jsonrpc_success({"tools": copy.deepcopy(static_mcp_tools.get("tools", []))}, req_id)
+            return _jsonrpc_success({"tools": copy.deepcopy(static_mcp_tools.get("tools", []))}, req_id), None, 200
 
         if method == "tools/call":
             tool_name = params.get("name")
             arguments = params.get("arguments", {})
             if not isinstance(tool_name, str) or not tool_name.strip():
-                return _jsonrpc_error(-32602, "Missing 'name' in params", request_id=req_id)
+                return _jsonrpc_error(-32602, "Missing 'name' in params", request_id=req_id), None, 200
             if arguments is None:
                 arguments = {}
             if not isinstance(arguments, dict):
-                return _jsonrpc_error(-32602, "'arguments' must be an object", request_id=req_id)
+                return _jsonrpc_error(-32602, "'arguments' must be an object", request_id=req_id), None, 200
             if tool_name not in valid_mcp_tool_names:
-                return _jsonrpc_error(-32602, f"Tool not found: {tool_name}", request_id=req_id)
+                return _jsonrpc_error(-32602, f"Tool not found: {tool_name}", request_id=req_id), None, 200
 
             if ephemeral:
                 runner = EnvRunner(plugin)
@@ -1022,10 +1136,8 @@ def create_openenv_app(
                 try:
                     call_res = bridge.call_tool(tool_name, arguments)
                 except (RuntimeError, ValueError, ValidationError) as exc:
-                    return _jsonrpc_error(-32603, str(exc), request_id=req_id)
-                res_dump = call_res.model_dump(mode="json")
-                res_dump["data"] = res_dump.get("structured_content")
-                return _jsonrpc_success(res_dump, req_id)
+                    return _jsonrpc_error(-32603, str(exc), request_id=req_id), None, 200
+                return _jsonrpc_success(_serialize_mcp_call_result(call_res), req_id), None, 200
 
             assert active_slot is not None and active_sid is not None
             with active_slot.lock:
@@ -1037,13 +1149,13 @@ def create_openenv_app(
                 try:
                     call_res = active_slot.bridge.call_tool(tool_name, arguments)
                 except (RuntimeError, ValueError, ValidationError) as exc:
-                    return _jsonrpc_error(-32603, str(exc), request_id=req_id)
+                    return _jsonrpc_error(-32603, str(exc), request_id=req_id), None, 200
                 active_slot.generation += 1
-                res_dump = call_res.model_dump(mode="json")
-                res_dump["data"] = res_dump.get("structured_content")
-                return _jsonrpc_success(res_dump, req_id)
+                return _jsonrpc_success(_serialize_mcp_call_result(call_res), req_id), None, 200
 
-        return _jsonrpc_error(-32601, f"Method not found: {method}", request_id=req_id)
+        if is_notification:
+            return None, None, 202
+        return _jsonrpc_error(-32601, f"Method not found: {method}", request_id=req_id), None, 200
 
     # -----------------------------------------------------------------------
     # Standard OpenEnv Info / Discovery Endpoints (available in all modes)
@@ -1166,20 +1278,61 @@ def create_openenv_app(
     # Standard OpenEnv MCP JSON-RPC 2.0 Endpoints (HTTP POST /mcp + WS /mcp)
     # -----------------------------------------------------------------------
 
+    @app.get("/mcp", tags=["MCP"])
+    def get_mcp() -> Response:
+        # Per MCP Streamable HTTP spec, return 405 when server does not open unsolicited SSE streams.
+        return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+    @app.delete("/mcp", tags=["MCP"])
+    def delete_mcp(
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+    ) -> Response:
+        if not mcp_session_id or not mcp_session_id.strip():
+            raise HTTPException(status_code=400, detail="Missing Mcp-Session-Id header.")
+        sid = mcp_session_id.strip()
+        now = time.monotonic()
+        with registry_lock:
+            _prune_expired_locked(now)
+            slot = sessions.get(sid)
+            if slot is None:
+                raise HTTPException(status_code=404, detail=f"Unknown or expired MCP session '{sid}'.")
+            if slot.pinned:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot close active WebSocket-managed session '{sid}'.",
+                )
+            sessions.pop(sid, None)
+        return Response(status_code=204)
+
     @app.post("/mcp", tags=["MCP"])
-    async def post_mcp(request_raw: Request) -> dict[str, Any]:
+    async def post_mcp(
+        request_raw: Request,
+        mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+    ) -> Response:
         try:
             body = await request_raw.body()
             request_dict = json.loads(body, parse_constant=_reject_nonfinite_json)
             if not isinstance(request_dict, dict):
-                return _jsonrpc_error(-32600, "Invalid Request: body must be a JSON object")
+                return JSONResponse(
+                    content=_jsonrpc_error(-32600, "Invalid Request: body must be a JSON object")
+                )
             rpc_req = _JsonRpcRequest.model_validate(request_dict)
         except (json.JSONDecodeError, ValueError):
-            return _jsonrpc_error(-32700, "Parse error")
+            return JSONResponse(content=_jsonrpc_error(-32700, "Parse error"))
         except ValidationError as exc:
-            return _jsonrpc_error(-32600, f"Invalid request: {exc}")
+            return JSONResponse(content=_jsonrpc_error(-32600, f"Invalid request: {exc}"))
 
-        return await asyncio.to_thread(_handle_jsonrpc_mcp, rpc_req)
+        resp_payload, issued_sid, status_code = await asyncio.to_thread(
+            _handle_jsonrpc_mcp,
+            rpc_req,
+            http_session_id=mcp_session_id,
+        )
+        headers: dict[str, str] = {}
+        if issued_sid is not None:
+            headers["Mcp-Session-Id"] = issued_sid
+        if resp_payload is None:
+            return Response(status_code=status_code, headers=headers)
+        return JSONResponse(content=resp_payload, status_code=status_code, headers=headers)
 
     @app.websocket("/mcp")
     async def mcp_websocket_endpoint(websocket: WebSocket) -> None:
@@ -1189,7 +1342,17 @@ def create_openenv_app(
         try:
             ws_sid, ws_slot = _create_ws_slot()
             while True:
-                raw_message = await websocket.receive_text()
+                ws_event = await websocket.receive()
+                if ws_event.get("type") == "websocket.disconnect":
+                    break
+                raw_message = ws_event.get("text")
+                if raw_message is None:
+                    err = _jsonrpc_error(
+                        -32600,
+                        "Binary WebSocket frames are not supported; send UTF-8 JSON text.",
+                    )
+                    await websocket.send_text(json.dumps(err, allow_nan=False))
+                    continue
                 if len(raw_message.encode("utf-8")) > max_payload_bytes:
                     err = _jsonrpc_error(
                         -32600,
@@ -1211,13 +1374,14 @@ def create_openenv_app(
                     await websocket.send_text(json.dumps(err, allow_nan=False))
                     continue
 
-                resp = await asyncio.to_thread(
+                resp, _, _ = await asyncio.to_thread(
                     _handle_jsonrpc_mcp,
                     rpc_req,
                     ws_session_id=ws_sid,
                     ws_slot=ws_slot,
                 )
-                await websocket.send_text(json.dumps(resp, allow_nan=False))
+                if resp is not None:
+                    await websocket.send_text(json.dumps(resp, allow_nan=False))
         except WebSocketDisconnect:
             pass
         except _SessionCapacityError as exc:
@@ -1256,7 +1420,17 @@ def create_openenv_app(
         try:
             ws_sid, ws_slot = _create_ws_slot()
             while True:
-                raw_message = await websocket.receive_text()
+                ws_event = await websocket.receive()
+                if ws_event.get("type") == "websocket.disconnect":
+                    break
+                raw_message = ws_event.get("text")
+                if raw_message is None:
+                    err = _ws_error_frame(
+                        "Binary WebSocket frames are not supported; send UTF-8 JSON text.",
+                        "VALIDATION_ERROR",
+                    )
+                    await websocket.send_text(json.dumps(err, allow_nan=False))
+                    continue
                 if len(raw_message.encode("utf-8")) > max_payload_bytes:
                     err = _ws_error_frame(
                         f"Message exceeds limit of {max_payload_bytes} bytes.",
@@ -1323,12 +1497,14 @@ def create_openenv_app(
                         except ValidationError as exc:
                             rpc_resp = _jsonrpc_error(-32600, f"Invalid request: {exc}")
                         else:
-                            rpc_resp = await asyncio.to_thread(
+                            rpc_resp, _, _ = await asyncio.to_thread(
                                 _handle_jsonrpc_mcp,
                                 rpc_req,
                                 ws_session_id=ws_sid,
                                 ws_slot=ws_slot,
                             )
+                            if rpc_resp is None:
+                                continue
                         response = {"type": "mcp", "data": rpc_resp}
 
                     else:
@@ -1473,7 +1649,7 @@ def create_openenv_app(
         if slot is None:
             return copy.deepcopy(static_mcp_tools)
         with slot.lock:
-            return slot.bridge.list_tools().model_dump(mode="json")
+            return slot.bridge.list_tools().model_dump(mode="json", by_alias=True, exclude_none=True)
 
     @app.post("/mcp/call", tags=["MCP"])
     def mcp_call_tool(
@@ -1626,7 +1802,7 @@ def _load_openenv_core_classes() -> tuple[type[Any], type[Any], type[Any], type[
             self._default_seed = default_seed
             self._default_difficulty = resolved_diff
             self._runner = EnvRunner(plugin)
-            self._static_mcp_tools = MCPToolBridge(self._runner).list_tools().model_dump(mode="json")
+            self._static_mcp_tools = MCPToolBridge(self._runner).list_tools().model_dump(mode="json", by_alias=True, exclude_none=True)
             self._valid_tool_names = {t["name"] for t in self._static_mcp_tools.get("tools", [])}
             self._lock = threading.RLock()
             self._episode_id: str | None = None
@@ -1730,7 +1906,7 @@ def _load_openenv_core_classes() -> tuple[type[Any], type[Any], type[Any], type[
                     Tool(
                         name=t.get("name", ""),
                         description=t.get("description") or "",
-                        input_schema=copy.deepcopy(t.get("inputSchema") or {}),
+                        input_schema=copy.deepcopy(t.get("inputSchema") or t.get("input_schema") or {}),
                     )
                     for t in self._static_mcp_tools.get("tools", [])
                 ]

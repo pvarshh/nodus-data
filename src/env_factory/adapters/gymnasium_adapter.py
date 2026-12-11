@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import copy
 import json
+import multiprocessing as mp
 import random
 import string
+import struct
+from types import ModuleType
 from typing import Any, Literal, Sequence
 
+import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
+from gymnasium.vector.utils.shared_memory import (
+    create_shared_memory,
+    read_from_shared_memory,
+    write_to_shared_memory,
+)
 from pydantic import ValidationError
 
 from env_factory.core.plugin import VerticalPlugin
@@ -25,7 +34,10 @@ def _reject_nonfinite_json(token: str) -> Any:
 class JsonObjectSpace(spaces.Space[dict[str, Any]]):
     """Gymnasium Space representing structured JSON-compatible dictionary observations."""
 
-    def __init__(self, *, seed: int | None = None) -> None:
+    def __init__(self, *, max_bytes: int = 65536, seed: int | None = None) -> None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 64:
+            raise ValueError("max_bytes must be an int >= 64")
+        self.max_bytes = max_bytes
         super().__init__(shape=None, dtype=None, seed=seed)
 
     def sample(self, mask: Any = None, probability: Any = None) -> dict[str, Any]:
@@ -52,7 +64,87 @@ class JsonObjectSpace(spaces.Space[dict[str, Any]]):
         return "JsonObjectSpace()"
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, JsonObjectSpace)
+        return isinstance(other, JsonObjectSpace) and self.max_bytes == other.max_bytes
+
+
+@create_shared_memory.register(JsonObjectSpace)
+def _create_json_object_shared_memory(
+    space: JsonObjectSpace,
+    n: int = 1,
+    ctx: ModuleType = mp,
+) -> Any:
+    return ctx.Array("B", n * (4 + space.max_bytes))
+
+
+@write_to_shared_memory.register(JsonObjectSpace)
+def _write_json_object_to_shared_memory(
+    space: JsonObjectSpace,
+    index: int,
+    values: dict[str, Any],
+    shared_memory: Any,
+) -> None:
+    encoded = json.dumps(values, allow_nan=False, default=str).encode("utf-8")
+    if len(encoded) > space.max_bytes:
+        raise ValueError(
+            f"Serialized observation ({len(encoded)} bytes) exceeds "
+            f"JsonObjectSpace.max_bytes={space.max_bytes}."
+        )
+    slot_size = 4 + space.max_bytes
+    offset = index * slot_size
+    buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
+    buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
+    buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+
+
+class _SharedJsonObservations(Sequence[dict[str, Any]]):
+    """Live view over JsonObjectSpace shared memory for Gymnasium AsyncVectorEnv.
+
+    Gymnasium's AsyncVectorEnv invokes read_from_shared_memory once in __init__ and
+    returns deepcopy(self.observations) (or self.observations when copy=False) after
+    each reset/step. Reading on demand ensures workers' updates are always observed.
+    """
+
+    def __init__(self, space: JsonObjectSpace, shared_memory: Any, n: int) -> None:
+        self._space = space
+        self._shared_memory = shared_memory
+        self._n = n
+
+    def _read_one(self, index: int) -> dict[str, Any]:
+        slot_size = 4 + self._space.max_bytes
+        buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
+        offset = index * slot_size
+        length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
+        if length == 0:
+            return {}
+        raw = buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
+        return json.loads(raw, parse_constant=_reject_nonfinite_json)
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return tuple(self._read_one(i) for i in range(*index.indices(self._n)))
+        if index < 0:
+            index += self._n
+        if index < 0 or index >= self._n:
+            raise IndexError("SharedJsonObservations index out of range")
+        return self._read_one(index)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> tuple[dict[str, Any], ...]:
+        return tuple(self._read_one(i) for i in range(self._n))
+
+    def __repr__(self) -> str:
+        return repr(tuple(self._read_one(i) for i in range(self._n)))
+
+
+@read_from_shared_memory.register(JsonObjectSpace)
+def _read_json_object_from_shared_memory(
+    space: JsonObjectSpace,
+    shared_memory: Any,
+    n: int = 1,
+) -> Sequence[dict[str, Any]]:
+    return _SharedJsonObservations(space, shared_memory, n)
 
 
 class ToolActionSpace(spaces.Space[dict[str, Any]]):
