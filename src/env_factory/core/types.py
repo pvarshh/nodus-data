@@ -5,7 +5,8 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+import jsonschema
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class DifficultyTier(str, Enum):
@@ -28,6 +29,18 @@ class ToolSpec(BaseModel):
     mutates_state: bool = True
     requires_auth: bool = False
     tags: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_schemas(self) -> ToolSpec:
+        for label, schema in (("input_schema", self.input_schema), ("output_schema", self.output_schema)):
+            if schema is None:
+                continue
+            try:
+                validator_cls = jsonschema.validators.validator_for(schema)
+                validator_cls.check_schema(schema)
+            except Exception as exc:
+                raise ValueError(f"ToolSpec '{self.name}' has invalid {label}: {exc}") from exc
+        return self
 
 
 class PolicySpec(BaseModel):
@@ -55,6 +68,39 @@ class WorldSpec(BaseModel):
     max_steps: int = Field(default=30, ge=1)
     difficulty_range: tuple[int, int] = (1, 5)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("difficulty_range", mode="before")
+    @classmethod
+    def _reject_bool_difficulty_range(cls, v: Any) -> Any:
+        if isinstance(v, (tuple, list)) and any(isinstance(x, bool) for x in v):
+            raise ValueError("difficulty_range bounds must be integers, not bool")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_spec_integrity(self) -> WorldSpec:
+        min_d, max_d = self.difficulty_range
+        if isinstance(min_d, bool) or isinstance(max_d, bool):
+            raise ValueError("difficulty_range bounds must be integers, not bool")
+        if min_d < 1 or min_d > max_d:
+            raise ValueError(
+                f"difficulty_range must satisfy 1 <= min <= max, got ({min_d}, {max_d})"
+            )
+
+        seen_tools: set[str] = set()
+        for tool in self.tools:
+            if tool.name in seen_tools:
+                raise ValueError(f"Duplicate tool name '{tool.name}' in WorldSpec '{self.domain}'.")
+            seen_tools.add(tool.name)
+
+        seen_policies: set[str] = set()
+        for policy in self.policies:
+            if policy.policy_id in seen_policies:
+                raise ValueError(
+                    f"Duplicate policy_id '{policy.policy_id}' in WorldSpec '{self.domain}'."
+                )
+            seen_policies.add(policy.policy_id)
+
+        return self
 
     def tool_map(self) -> dict[str, ToolSpec]:
         return {tool.name: tool for tool in self.tools}

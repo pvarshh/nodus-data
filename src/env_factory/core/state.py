@@ -9,6 +9,20 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+_SENTINEL_KEYS: frozenset[str] = frozenset(
+    {
+        "__nonfinite__",
+        "__tuple__",
+        "__set__",
+        "__frozenset__",
+        "__typed_dict__",
+        "__bytes__",
+        "__bytearray__",
+        "__repr__",
+        "__escaped_dict__",
+    }
+)
+
 
 def _canonicalize(value: Any) -> Any:
     """Transform arbitrary Python values into an unambiguous, JSON-safe canonical tree.
@@ -17,7 +31,7 @@ def _canonicalize(value: Any) -> Any:
     - bool and int never collide (JSON true/false vs integer).
     - -0.0 normalizes to 0.0.
     - NaN, +Inf, -Inf serialize deterministically without emitting non-standard JSON.
-    - tuples and lists never collide.
+    - tuples, lists, sets, frozensets, bytes, and plain dicts never collide (sentinel keys escaped).
     - sets and frozensets serialize deterministically independent of PYTHONHASHSEED.
     - dicts with mixed or non-string keys sort deterministically without TypeError or key collisions.
     """
@@ -29,6 +43,10 @@ def _canonicalize(value: Any) -> Any:
         if math.isinf(value):
             return {"__nonfinite__": "Infinity" if value > 0 else "-Infinity"}
         return 0.0 if value == 0.0 else value
+    if isinstance(value, bytes):
+        return {"__bytes__": value.hex()}
+    if isinstance(value, bytearray):
+        return {"__bytearray__": value.hex()}
     if isinstance(value, list):
         return [_canonicalize(v) for v in value]
     if isinstance(value, tuple):
@@ -44,7 +62,10 @@ def _canonicalize(value: Any) -> Any:
         return {tag: items}
     if isinstance(value, dict):
         if all(type(k) is str for k in value):
-            return {k: _canonicalize(value[k]) for k in sorted(value)}
+            canon_dict = {k: _canonicalize(value[k]) for k in sorted(value)}
+            if len(canon_dict) == 1 and next(iter(canon_dict)) in _SENTINEL_KEYS:
+                return {"__escaped_dict__": canon_dict}
+            return canon_dict
         entries = []
         for k, v in value.items():
             ck = _canonicalize(k)
@@ -76,6 +97,11 @@ def canonical_hash(data: Any) -> str:
     return hashlib.sha256(canonical_json(data).encode("utf-8")).hexdigest()
 
 
+def _typed_dict_key(k: Any) -> tuple[type, str]:
+    """Hashable, NaN-safe, strict-type key identity for arbitrary dictionary keys."""
+    return (type(k), canonical_json(k))
+
+
 def strict_equal(a: Any, b: Any) -> bool:
     """Type-strict deep equality avoiding Python int/bool collisions and NaN inequality bugs."""
     if type(a) is not type(b):
@@ -93,9 +119,12 @@ def strict_equal(a: Any, b: Any) -> bool:
                 if k not in b or not strict_equal(av, b[k]):
                     return False
             return True
-        # General path: prevent {1: "x"} matching {True: "x"}.
-        a_items = {(type(k), k): v for k, v in a.items()}
-        b_items = {(type(k), k): v for k, v in b.items()}
+        # General path: NaN-safe and prevents {1: "x"} matching {True: "x"}.
+        a_items = {_typed_dict_key(k): v for k, v in a.items()}
+        b_items = {_typed_dict_key(k): v for k, v in b.items()}
+        if len(a_items) != len(a) or len(b_items) != len(b):
+            # Fallback if distinct keys (e.g. two distinct NaN objects) exist inside one dict.
+            return canonical_json(a) == canonical_json(b)
         if a_items.keys() != b_items.keys():
             return False
         return all(strict_equal(a_items[tk], b_items[tk]) for tk in a_items)
@@ -185,22 +214,27 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
                         _walk(a[k], b[k], child)
                 return
 
-            a_typed = {(type(k), k): v for k, v in a.items()}
-            b_typed = {(type(k), k): v for k, v in b.items()}
+            a_typed: dict[tuple[type, str], tuple[Any, Any]] = {
+                _typed_dict_key(k): (k, v) for k, v in a.items()
+            }
+            b_typed: dict[tuple[type, str], tuple[Any, Any]] = {
+                _typed_dict_key(k): (k, v) for k, v in b.items()
+            }
             all_tkeys = sorted(
                 set(a_typed.keys()) | set(b_typed.keys()),
-                key=lambda tk: (tk[0].__qualname__, canonical_json(tk[1])),
+                key=lambda tk: (tk[0].__qualname__, tk[1]),
             )
             for tk in all_tkeys:
-                k = tk[1]
-                child = f"{path}.{k}" if path else str(k)
+                raw_k = a_typed[tk][0] if tk in a_typed else b_typed[tk][0]
+                key_label = raw_k if type(raw_k) is str else f"<{tk[0].__qualname__}:{tk[1]}>"
+                child = f"{path}.{key_label}" if path else key_label
                 if tk not in a_typed:
                     changes.append(
                         FieldChange(
                             path=child,
                             kind="added",
                             before=None,
-                            after=copy.deepcopy(b_typed[tk]),
+                            after=copy.deepcopy(b_typed[tk][1]),
                         )
                     )
                 elif tk not in b_typed:
@@ -208,12 +242,12 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
                         FieldChange(
                             path=child,
                             kind="removed",
-                            before=copy.deepcopy(a_typed[tk]),
+                            before=copy.deepcopy(a_typed[tk][1]),
                             after=None,
                         )
                     )
                 else:
-                    _walk(a_typed[tk], b_typed[tk], child)
+                    _walk(a_typed[tk][1], b_typed[tk][1], child)
             return
         if not strict_equal(a, b):
             changes.append(
@@ -231,7 +265,7 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
 
 def get_by_dotted_path(data: dict[str, Any], path: str) -> tuple[bool, Any]:
     """Resolve a dotted key path (e.g. 'accounts.acct_1.balance') inside nested dicts."""
-    if not path:
+    if not path or not isinstance(data, dict):
         return False, None
     cur: Any = data
     for part in path.split("."):

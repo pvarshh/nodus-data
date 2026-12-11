@@ -17,6 +17,30 @@ from env_factory.core.types import (
     WorldSpec,
 )
 
+_VALID_CHECK_CATEGORIES: frozenset[str] = frozenset(
+    {"state_diff", "action_trace", "policy", "budget", "custom"}
+)
+
+
+def _context_mutables_hash(
+    trace: tuple[StepRecord, ...],
+    task: TaskSpec,
+    world_spec: WorldSpec,
+) -> str:
+    """Fast canonical digest of all mutable dict payloads inside frozen trace/task/spec models."""
+    return canonical_hash(
+        (
+            tuple(
+                (r.action.arguments, r.observation.visible_state, r.observation.tool_result)
+                for r in trace
+            ),
+            task.expected_state_patch,
+            task.verifier_config,
+            world_spec.metadata,
+            world_spec.state_schema,
+        )
+    )
+
 
 @dataclass(frozen=True)
 class VerifyContext:
@@ -46,12 +70,20 @@ class DeterministicCheck(ABC):
         weight: float = 1.0,
         hard_constraint: bool = False,
     ) -> None:
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise ValueError("check_id must be a non-empty string")
+        if category not in _VALID_CHECK_CATEGORIES:
+            raise ValueError(
+                f"category must be one of {sorted(_VALID_CHECK_CATEGORIES)}, got {category!r}"
+            )
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise TypeError("weight must be a finite number > 0, not bool")
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError("weight must be finite and > 0")
         self.check_id = check_id
         self.category = category
         self.weight = float(weight)
-        self.hard_constraint = hard_constraint
+        self.hard_constraint = bool(hard_constraint)
 
     @abstractmethod
     def evaluate(self, ctx: VerifyContext) -> CheckEvidence:
@@ -77,6 +109,8 @@ class CompositeVerifier(Verifier):
         zero_score_on_hard_fail: bool = True,
         require_state_or_policy_check: bool = True,
     ) -> None:
+        if isinstance(pass_threshold, bool) or not isinstance(pass_threshold, (int, float)):
+            raise TypeError("pass_threshold must be a finite number in (0.0, 1.0], not bool")
         if not math.isfinite(pass_threshold) or not (0.0 < pass_threshold <= 1.0):
             raise ValueError("pass_threshold must be finite and in (0.0, 1.0]")
         self._static_checks = tuple(checks)
@@ -109,6 +143,10 @@ class CompositeVerifier(Verifier):
 
         seen_ids: set[str] = set()
         for c in all_checks:
+            if not isinstance(c, DeterministicCheck):
+                raise TypeError(
+                    f"CompositeVerifier checks must be DeterministicCheck instances, got {type(c).__name__}"
+                )
             if c.check_id in seen_ids:
                 raise ValueError(f"Duplicate check_id '{c.check_id}' in CompositeVerifier.")
             seen_ids.add(c.check_id)
@@ -123,6 +161,7 @@ class CompositeVerifier(Verifier):
 
         init_hash = canonical_hash(initial_state)
         final_hash = canonical_hash(final_state)
+        ctx_mut_hash = _context_mutables_hash(trace, task, world_spec)
         diff = compute_state_diff(initial_state, final_state)
         ctx = VerifyContext(
             initial_state=initial_state,
@@ -135,27 +174,46 @@ class CompositeVerifier(Verifier):
 
         evidences: list[CheckEvidence] = []
         hard_failed: list[str] = []
-        total_weight = 0.0
-        weighted_sum = 0.0
 
         for check in all_checks:
             ev = check.evaluate(ctx)
+            if not isinstance(ev, CheckEvidence):
+                raise TypeError(
+                    f"DeterministicCheck '{check.check_id}' must return CheckEvidence, got {type(ev).__name__}"
+                )
             if canonical_hash(initial_state) != init_hash or canonical_hash(final_state) != final_hash:
                 raise RuntimeError(
                     f"DeterministicCheck '{check.check_id}' mutated state during verification; checks must be pure."
+                )
+            if ev.check_id != check.check_id:
+                raise ValueError(
+                    f"Check '{check.check_id}' returned mismatched check_id '{ev.check_id}'."
                 )
             if ev.category != check.category:
                 raise ValueError(
                     f"Check '{check.check_id}' returned category '{ev.category}', expected '{check.category}'."
                 )
+            if not math.isclose(ev.weight, check.weight, rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(
+                    f"Check '{check.check_id}' returned mismatched weight {ev.weight}, expected {check.weight}."
+                )
             evidences.append(ev)
-            total_weight += ev.weight
-            weighted_sum += ev.score * ev.weight
             if (check.hard_constraint or ev.hard_constraint) and not ev.passed:
                 hard_failed.append(ev.check_id)
 
+        if _context_mutables_hash(trace, task, world_spec) != ctx_mut_hash:
+            raise RuntimeError(
+                "DeterministicCheck mutated verification context (trace/task/world_spec); checks must be pure."
+            )
+
+        # Overflow-proof weighted average using max-weight normalization + math.fsum.
+        max_weight = max(e.weight for e in evidences)
+        scaled_weights = [e.weight / max_weight for e in evidences]
+        total_weight = math.fsum(scaled_weights)
+        weighted_sum = math.fsum(e.score * sw for e, sw in zip(evidences, scaled_weights))
         raw_score = weighted_sum / total_weight if total_weight > 0 else 0.0
         raw_score = min(1.0, max(0.0, raw_score))
+
         if hard_failed:
             final_score = 0.0 if self._zero_score_on_hard_fail else round(raw_score, 6)
             passed = False
@@ -166,7 +224,7 @@ class CompositeVerifier(Verifier):
             else:
                 passed = raw_score >= self._pass_threshold
             final_score = round(raw_score, 6)
-            # Never round a failing sub-1.0 score up to 1.0 when pass_threshold == 1.0.
+            # Never round a failing sub-threshold score up to pass_threshold.
             if not passed and final_score >= self._pass_threshold:
                 final_score = min(raw_score, self._pass_threshold - 1e-6)
                 final_score = max(0.0, round(final_score, 6))

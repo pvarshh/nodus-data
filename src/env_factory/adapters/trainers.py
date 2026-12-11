@@ -14,14 +14,29 @@ from env_factory.core.types import Action, EpisodeTrace
 
 _OPEN_TAG_RE = re.compile(r"<tool_call>")
 _CLOSE_TAG_RE = re.compile(r"</tool_call>")
+_MAX_ACTION_CHARS = 262_144
 
 
-def _extract_single_tool_call_json(action_text: str) -> str:
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is disallowed in tool actions.")
+
+
+def _extract_single_tool_call_json(
+    action_text: str,
+    *,
+    max_action_chars: int = _MAX_ACTION_CHARS,
+) -> str:
     """Extract exactly one JSON object from raw JSON or a single <tool_call>...</tool_call> block.
 
-    Rejects unclosed tags, multiple <tool_call> blocks, or trailing non-JSON injection inside a tag.
-    Handles nested JSON strings that may themselves contain '</tool_call>'.
+    Rejects non-strings, oversized payloads, stray leading/trailing closing tags, unclosed tags,
+    multiple <tool_call> blocks, or non-finite JSON tokens. Handles nested JSON strings that
+    may themselves contain '</tool_call>'.
     """
+    if not isinstance(action_text, str):
+        raise ValueError(f"Action text must be a str, got {type(action_text).__name__}.")
+    if len(action_text) > max_action_chars:
+        raise ValueError(f"Action text exceeds max length of {max_action_chars} characters.")
+
     text = action_text.strip()
     if not text:
         raise ValueError("Empty action text.")
@@ -32,9 +47,13 @@ def _extract_single_tool_call_json(action_text: str) -> str:
             raise ValueError("Unexpected closing </tool_call> tag without opening <tool_call>.")
         return text
 
+    prefix_before_open = text[: open_matches[0].start()]
+    if _CLOSE_TAG_RE.search(prefix_before_open):
+        raise ValueError("Unexpected closing </tool_call> tag before opening <tool_call>.")
+
     # Parse JSON starting right after the first <tool_call>, using JSONDecoder.raw_decode so
     # string literals containing '</tool_call>' do not truncate parsing prematurely.
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite_json)
     start_after_open = open_matches[0].end()
     ws_offset = len(text[start_after_open:]) - len(text[start_after_open:].lstrip())
     json_start = start_after_open + ws_offset
@@ -61,7 +80,7 @@ def parse_text_action(action_text: str) -> Action:
     """Parse an LLM text output containing raw JSON or <tool_call>{...}</tool_call> into an Action."""
     json_blob = _extract_single_tool_call_json(action_text)
     try:
-        data = json.loads(json_blob)
+        data = json.loads(json_blob, parse_constant=_reject_nonfinite_json)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON action: {exc.msg}") from exc
     if not isinstance(data, dict):
@@ -74,7 +93,7 @@ def parse_text_action(action_text: str) -> Action:
         if not isinstance(args, dict):
             raise ValueError("Tool 'arguments' must be a JSON object.")
         is_term = (
-            bool(data["is_terminal"])
+            data["is_terminal"]
             if "is_terminal" in data
             else data["name"] == "submit"
         )
@@ -125,6 +144,7 @@ class SkyRLTextEnvAdapter:
                 for t in self._runner.world_spec.tools
             ],
             sort_keys=True,
+            allow_nan=False,
         )
         messages = [
             {
@@ -142,6 +162,7 @@ class SkyRLTextEnvAdapter:
                     {"instruction": obs.message, "visible_state": obs.visible_state},
                     sort_keys=True,
                     default=str,
+                    allow_nan=False,
                 ),
             },
         ]
@@ -165,13 +186,20 @@ class SkyRLTextEnvAdapter:
             # Surface malformed model output cleanly as an observation so RL learns format compliance.
             done = self.turns >= self.max_turns
             self._done = done
+            reward = 0.0
+            meta: dict[str, Any] = {"parse_error": str(exc), "turns": self.turns}
+            if done:
+                ver = self._runner.verify()
+                reward = float(ver.score if ver.passed else 0.0)
+                meta["verification"] = ver.model_dump()
+                meta["truncated_by_max_turns"] = True
             return {
                 "observations": [
                     {"role": "user", "content": json.dumps({"ok": False, "parse_error": str(exc)})}
                 ],
-                "reward": 0.0,
+                "reward": reward,
                 "done": done,
-                "metadata": {"parse_error": str(exc), "turns": self.turns},
+                "metadata": meta,
             }
 
         res = self._runner.step(action)
@@ -196,7 +224,10 @@ class SkyRLTextEnvAdapter:
         }
         return {
             "observations": [
-                {"role": "user", "content": json.dumps(obs_payload, sort_keys=True, default=str)}
+                {
+                    "role": "user",
+                    "content": json.dumps(obs_payload, sort_keys=True, default=str, allow_nan=False),
+                }
             ],
             "reward": reward,
             "done": done,
@@ -247,7 +278,7 @@ class PrimeVerifiersAdapter:
                         {"role": "user", "content": obs.message},
                     ],
                     "visible_state": obs.visible_state,
-                    "tools": [t.model_dump() for t in spec.tools],
+                    "tools": [t.model_dump(mode="json") for t in spec.tools],
                     "max_steps": min(task.max_steps, spec.max_steps),
                     "tags": list(task.tags),
                 }
@@ -283,6 +314,7 @@ class GRPOBatchExporter:
                         },
                         sort_keys=True,
                         default=str,
+                        allow_nan=False,
                     ),
                 }
             )
@@ -297,6 +329,7 @@ class GRPOBatchExporter:
                         },
                         sort_keys=True,
                         default=str,
+                        allow_nan=False,
                     ),
                 }
             )
@@ -312,15 +345,18 @@ class GRPOBatchExporter:
         """Convert a group of K rollouts for the same prompt into a GRPO-ready batch dict."""
         if not traces:
             raise ValueError("traces must be non-empty")
+        if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+            raise TypeError(f"eps must be a finite float >= 0, got {type(eps).__name__}")
         if not math.isfinite(eps) or eps < 0.0:
             raise ValueError(f"eps={eps} must be finite and >= 0")
 
         ref_domain = traces[0].domain
         ref_task_id = traces[0].task_id
+        ref_instruction = traces[0].instruction
         for t in traces[1:]:
-            if t.domain != ref_domain or t.task_id != ref_task_id:
+            if t.domain != ref_domain or t.task_id != ref_task_id or t.instruction != ref_instruction:
                 raise ValueError(
-                    f"All traces in a GRPO group must share (domain, task_id); "
+                    f"All traces in a GRPO group must share (domain, task_id, instruction); "
                     f"expected ({ref_domain!r}, {ref_task_id!r}), got ({t.domain!r}, {t.task_id!r})."
                 )
 

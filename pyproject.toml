@@ -20,6 +20,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "hypothesis>=6.100",
+    "uvicorn>=0.29",
 ]
 
 [tool.setuptools.packages.find]

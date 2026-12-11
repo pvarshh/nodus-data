@@ -289,6 +289,8 @@ class StepBudgetCheck(DeterministicCheck):
             weight=weight,
             hard_constraint=hard_constraint,
         )
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int):
+            raise TypeError("max_steps must be an int >= 0, not bool")
         if max_steps < 0:
             raise ValueError("max_steps must be >= 0")
         self._max_steps = max_steps

@@ -105,7 +105,16 @@ class PluginRegistry:
         self._plugins: dict[str, VerticalPlugin] = {}
 
     def register(self, plugin: VerticalPlugin, *, overwrite: bool = False) -> None:
-        domain = plugin.world_spec().domain
+        if not isinstance(plugin, VerticalPlugin):
+            raise TypeError(
+                f"PluginRegistry.register expects a VerticalPlugin, got {type(plugin).__name__}"
+            )
+        spec = plugin.world_spec()
+        if not isinstance(spec, WorldSpec):
+            raise TypeError(
+                f"Plugin.world_spec() must return a WorldSpec, got {type(spec).__name__}"
+            )
+        domain = spec.domain
         if domain in self._plugins and not overwrite:
             raise ValueError(f"Plugin for domain '{domain}' is already registered.")
         self._plugins[domain] = plugin

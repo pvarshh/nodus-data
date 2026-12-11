@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
             runner = EnvRunner(plugin)
             runner.reset(args.seed, difficulty=args.difficulty)
             _, ver = runner.replay(runner.current_task.oracle_actions)
-        except ValueError as exc:
+        except (ValueError, TypeError, RuntimeError) as exc:
             print(json.dumps({"error": str(exc)}), file=sys.stderr)
             return 2
         print(json.dumps(ver.model_dump(), indent=2, sort_keys=True))
@@ -80,9 +80,13 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        report = QualityGate(QualityGateConfig()).evaluate(
-            plugin, difficulty=args.difficulty, baseline_agent=baseline
-        )
+        try:
+            report = QualityGate(QualityGateConfig()).evaluate(
+                plugin, difficulty=args.difficulty, baseline_agent=baseline
+            )
+        except (ValueError, TypeError, RuntimeError) as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 2
         print(json.dumps(report.model_dump(), indent=2, sort_keys=True))
         return 0 if report.admitted else 2
 
