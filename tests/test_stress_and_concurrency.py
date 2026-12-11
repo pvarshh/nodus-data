@@ -106,7 +106,7 @@ def test_openenv_concurrent_multi_session_and_same_session_locking() -> None:
 
         r_reset = client.post("/reset", json={"seed": seed, "difficulty": diff}, headers=hdr)
         assert r_reset.status_code == 200
-        assert r_reset.json()["session_id"] == sid
+        assert r_reset.json()["observation"]["metadata"]["session_id"] == sid
 
         ref = EnvRunner(plugin)
         ref.reset(seed=seed, difficulty=diff)

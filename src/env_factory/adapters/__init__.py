@@ -1,6 +1,7 @@
 from env_factory.adapters.gymnasium_adapter import GymnasiumEnvAdapter
 from env_factory.adapters.harbor_export import export_harbor_bundle
-from env_factory.adapters.mcp_adapter import MCPToolBridge, create_openenv_app
+from env_factory.adapters.mcp_adapter import MCPToolBridge
+from env_factory.adapters.openenv_adapter import create_openenv_app
 from env_factory.adapters.trainers import (
     GRPOBatchExporter,
     PrimeVerifiersAdapter,
