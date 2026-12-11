@@ -26,8 +26,9 @@ def _context_mutables_hash(
     trace: tuple[StepRecord, ...],
     task: TaskSpec,
     world_spec: WorldSpec,
+    state_diff: StateDiff | None = None,
 ) -> str:
-    """Fast canonical digest of all mutable dict payloads inside frozen trace/task/spec models."""
+    """Fast canonical digest of all mutable dict payloads inside frozen trace/task/spec/diff models."""
     return canonical_hash(
         (
             tuple(
@@ -36,8 +37,18 @@ def _context_mutables_hash(
             ),
             task.expected_state_patch,
             task.verifier_config,
+            tuple(a.arguments for a in task.oracle_actions),
+            {
+                k: tuple(a.arguments for a in acts)
+                for k, acts in task.shortcut_probes.items()
+            },
             world_spec.metadata,
             world_spec.state_schema,
+            tuple((t.input_schema, t.output_schema) for t in world_spec.tools),
+            tuple(p.params for p in world_spec.policies),
+            tuple((c.path, c.kind, c.before, c.after) for c in state_diff.changes)
+            if state_diff is not None
+            else (),
         )
     )
 
@@ -161,8 +172,8 @@ class CompositeVerifier(Verifier):
 
         init_hash = canonical_hash(initial_state)
         final_hash = canonical_hash(final_state)
-        ctx_mut_hash = _context_mutables_hash(trace, task, world_spec)
         diff = compute_state_diff(initial_state, final_state)
+        ctx_mut_hash = _context_mutables_hash(trace, task, world_spec, diff)
         ctx = VerifyContext(
             initial_state=initial_state,
             final_state=final_state,
@@ -201,9 +212,9 @@ class CompositeVerifier(Verifier):
             if (check.hard_constraint or ev.hard_constraint) and not ev.passed:
                 hard_failed.append(ev.check_id)
 
-        if _context_mutables_hash(trace, task, world_spec) != ctx_mut_hash:
+        if _context_mutables_hash(trace, task, world_spec, diff) != ctx_mut_hash:
             raise RuntimeError(
-                "DeterministicCheck mutated verification context (trace/task/world_spec); checks must be pure."
+                "DeterministicCheck mutated verification context (trace/task/world_spec/diff); checks must be pure."
             )
 
         # Overflow-proof weighted average using max-weight normalization + math.fsum.

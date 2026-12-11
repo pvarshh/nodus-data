@@ -10,11 +10,16 @@ from typing import Any, Literal, Sequence
 
 import gymnasium as gym
 from gymnasium import spaces
+from pydantic import ValidationError
 
 from env_factory.core.plugin import VerticalPlugin
 from env_factory.core.runner import EnvRunner
 from env_factory.core.types import Action, ToolSpec
 from env_factory.quality_gate.probes import _dummy_args_for_schema
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is disallowed.")
 
 
 class JsonObjectSpace(spaces.Space[dict[str, Any]]):
@@ -80,14 +85,30 @@ class ToolActionSpace(spaces.Space[dict[str, Any]]):
             return True
         if isinstance(x, str):
             try:
-                parsed = json.loads(x)
-            except json.JSONDecodeError:
+                parsed = json.loads(x, parse_constant=_reject_nonfinite_json)
+            except (json.JSONDecodeError, ValueError):
                 return False
-            return isinstance(parsed, dict) and isinstance(parsed.get("tool"), str) and len(parsed["tool"]) >= 1
+            if not isinstance(parsed, dict):
+                return False
+            tool = parsed.get("tool")
+            args = parsed.get("arguments", {})
+            is_term = parsed.get("is_terminal", False)
+            return (
+                isinstance(tool, str)
+                and len(tool) >= 1
+                and isinstance(args, dict)
+                and isinstance(is_term, bool)
+            )
         if isinstance(x, dict):
             tool = x.get("tool")
             args = x.get("arguments", {})
-            return isinstance(tool, str) and len(tool) >= 1 and isinstance(args, dict)
+            is_term = x.get("is_terminal", False)
+            return (
+                isinstance(tool, str)
+                and len(tool) >= 1
+                and isinstance(args, dict)
+                and isinstance(is_term, bool)
+            )
         return False
 
     def __repr__(self) -> str:
@@ -118,7 +139,14 @@ class GymnasiumEnvAdapter(gym.Env):
             raise ValueError(
                 f"Unsupported render_mode={render_mode!r}; supported: {self.metadata['render_modes']}"
             )
+        if isinstance(default_difficulty, bool) or not isinstance(default_difficulty, int):
+            raise TypeError(f"default_difficulty must be an int, got {type(default_difficulty).__name__}")
         self._runner = EnvRunner(plugin)
+        min_d, max_d = self._runner.world_spec.difficulty_range
+        if not (min_d <= default_difficulty <= max_d):
+            raise ValueError(
+                f"default_difficulty={default_difficulty} out of WorldSpec range [{min_d}, {max_d}]"
+            )
         self._default_difficulty = default_difficulty
         self._obs_mode = obs_mode
         self.render_mode = render_mode
@@ -136,7 +164,7 @@ class GymnasiumEnvAdapter(gym.Env):
 
     def _format_obs(self, obs_dict: dict[str, Any]) -> dict[str, Any] | str:
         if self._obs_mode == "text":
-            return json.dumps(obs_dict, sort_keys=True, ensure_ascii=True, default=str)
+            return json.dumps(obs_dict, sort_keys=True, ensure_ascii=True, default=str, allow_nan=False)
         # Ensure fresh non-shared containers (including lists/dicts) for Gymnasium compliance.
         fresh = copy.deepcopy(obs_dict)
         if isinstance(fresh.get("available_tools"), tuple):
@@ -149,13 +177,18 @@ class GymnasiumEnvAdapter(gym.Env):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
+        if isinstance(seed, bool):
+            raise TypeError("seed must be an int or None, not bool")
         super().reset(seed=seed)
         opts = options or {}
         if seed is None:
             resolved_seed = int(self.np_random.integers(0, 2**31 - 1))
         else:
             resolved_seed = int(seed)
-        difficulty = int(opts.get("difficulty", self._default_difficulty))
+        raw_difficulty = opts.get("difficulty", self._default_difficulty)
+        if isinstance(raw_difficulty, bool) or not isinstance(raw_difficulty, int):
+            raise TypeError(f"difficulty must be an int, got {type(raw_difficulty).__name__}")
+        difficulty = int(raw_difficulty)
         obs = self._runner.reset(resolved_seed, difficulty=difficulty)
         info = {
             "domain": self._runner.world_spec.domain,
@@ -172,12 +205,12 @@ class GymnasiumEnvAdapter(gym.Env):
         parsed: Action | dict[str, Any]
         if isinstance(action, str):
             try:
-                decoded = json.loads(action)
+                decoded = json.loads(action, parse_constant=_reject_nonfinite_json)
                 if not isinstance(decoded, dict) or not isinstance(decoded.get("tool"), str) or not decoded["tool"]:
                     parsed = Action(tool="__malformed_action__", arguments={"raw": action})
                 else:
-                    parsed = decoded
-            except json.JSONDecodeError:
+                    parsed = Action.model_validate(decoded)
+            except (json.JSONDecodeError, ValueError, ValidationError):
                 parsed = Action(tool="__malformed_action__", arguments={"raw": action})
         else:
             parsed = action

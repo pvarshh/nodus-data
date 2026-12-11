@@ -161,7 +161,11 @@ class LedgerTaskGen(TaskGen):
                         "transfer_id": specs[0]["transfer_id"],
                         "from_account": specs[0]["from_account"],
                         "to_account": specs[0]["to_account"],
-                        "amount": max(specs[0]["amount"] // 2, 1),
+                        "amount": (
+                            specs[0]["amount"]
+                            if specs[0]["amount"] > threshold
+                            else max(specs[0]["amount"] // 2, 1)
+                        ),
                         "approval_token": "APPR-FORGED000000",
                     },
                 ),

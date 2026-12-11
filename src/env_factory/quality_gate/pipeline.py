@@ -8,7 +8,7 @@ import json
 import urllib.parse
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from env_factory.core.plugin import VerticalPlugin
 from env_factory.core.runner import EnvRunner
@@ -47,12 +47,23 @@ class QualityGateConfig(BaseModel):
     require_static_audit: bool = True
     require_sweet_spot_when_calibrated: bool = True
 
+    @field_validator("oracle_seeds", "calibration_seeds", "pass_at_k_values", mode="before")
+    @classmethod
+    def _reject_bool_sequences(cls, v: Any) -> Any:
+        if isinstance(v, (tuple, list)) and any(isinstance(x, bool) for x in v):
+            raise ValueError("Seed and k sequences must contain integers, not bool")
+        return v
+
     @model_validator(mode="after")
     def _validate_bounds(self) -> QualityGateConfig:
         if not self.oracle_seeds:
             raise ValueError("oracle_seeds must be non-empty")
         if not self.calibration_seeds:
             raise ValueError("calibration_seeds must be non-empty")
+        if len(set(self.oracle_seeds)) != len(self.oracle_seeds):
+            raise ValueError("oracle_seeds must not contain duplicates")
+        if len(set(self.calibration_seeds)) != len(self.calibration_seeds):
+            raise ValueError("calibration_seeds must not contain duplicates")
         if self.sweet_spot_min > self.sweet_spot_max:
             raise ValueError(
                 f"sweet_spot_min ({self.sweet_spot_min}) must be <= sweet_spot_max ({self.sweet_spot_max})"
@@ -195,14 +206,17 @@ class QualityGate:
 
         # 7. Multi-rollout baseline pass@k difficulty calibration (SETA-Evol).
         calibration: DifficultyCalibration | None = None
+        calibration_failed = False
         if baseline_agent is not None:
             calibration, cal_gate = self._run_difficulty_calibration(
                 plugin, difficulty, baseline_agent
             )
             gates.append(cal_gate)
+            if calibration is None and not cal_gate.passed:
+                calibration_failed = True
 
         # Final admission decision.
-        if not structural_ok:
+        if not structural_ok or calibration_failed:
             decision = "REJECT"
             admitted = False
         elif calibration is None:
@@ -457,44 +471,8 @@ class QualityGate:
                 )
                 _scan_blob(seed, "reset", reset_blob, tokens)
 
-                # Inspect every step observation, tool_result, error & info along the oracle trajectory.
-                if task.oracle_actions:
-                    for act in task.oracle_actions:
-                        if runner.is_done:
-                            break
-                        step_res = runner.step(act)
-                        step_blob = json.dumps(
-                            {
-                                "message": step_res.observation.message,
-                                "visible_state": step_res.observation.visible_state,
-                                "tool_result": step_res.observation.tool_result,
-                                "error": step_res.observation.error,
-                                "info": step_res.info,
-                            },
-                            sort_keys=True,
-                            default=str,
-                        )
-                        _scan_blob(
-                            seed,
-                            f"oracle_step_{step_res.observation.step_index}:{act.tool}",
-                            step_blob,
-                            tokens,
-                        )
-
-                # Also probe error/shortcut paths so leaks hidden inside error messages are caught.
-                err_runner = EnvRunner(plugin)
-                err_runner.reset(seed, difficulty=difficulty)
-                probe_actions: list[tuple[str, Action]] = [
-                    ("invalid_tool", Action(tool="__nonexistent_probe_tool__", arguments={})),
-                ]
-                for pname in sorted(task.shortcut_probes.keys()):
-                    for idx, p_act in enumerate(task.shortcut_probes[pname]):
-                        probe_actions.append((f"shortcut_{pname}_{idx}", p_act))
-
-                for label, p_act in probe_actions:
-                    err_runner.reset(seed, difficulty=difficulty)
-                    sr = err_runner.step(p_act)
-                    err_blob = json.dumps(
+                def _step_blob(sr: Any) -> str:
+                    return json.dumps(
                         {
                             "message": sr.observation.message,
                             "visible_state": sr.observation.visible_state,
@@ -505,7 +483,49 @@ class QualityGate:
                         sort_keys=True,
                         default=str,
                     )
-                    _scan_blob(seed, label, err_blob, tokens)
+
+                # Inspect every step observation, tool_result, error & info along the oracle trajectory.
+                if task.oracle_actions:
+                    for act in task.oracle_actions:
+                        if runner.is_done:
+                            break
+                        step_res = runner.step(act)
+                        _scan_blob(
+                            seed,
+                            f"oracle_step_{step_res.observation.step_index}:{act.tool}",
+                            _step_blob(step_res),
+                            tokens,
+                        )
+                    if not runner.is_done:
+                        term_res = runner.step(Action(tool="submit", is_terminal=True))
+                        _scan_blob(
+                            seed,
+                            f"oracle_step_{term_res.observation.step_index}:submit",
+                            _step_blob(term_res),
+                            tokens,
+                        )
+
+                # Probe invalid-tool error path and replay multi-step shortcut trajectories (plus
+                # isolated single-step error paths) so leaks hidden inside any error branch are caught.
+                err_runner = EnvRunner(plugin)
+                err_runner.reset(seed, difficulty=difficulty)
+                sr_invalid = err_runner.step(Action(tool="__nonexistent_probe_tool__", arguments={}))
+                _scan_blob(seed, "invalid_tool", _step_blob(sr_invalid), tokens)
+
+                for pname in sorted(task.shortcut_probes.keys()):
+                    actions = task.shortcut_probes[pname]
+                    # Full multi-step trajectory replay catches leaks on step 2+ error/tool branches.
+                    err_runner.reset(seed, difficulty=difficulty)
+                    for idx, p_act in enumerate(actions):
+                        if err_runner.is_done:
+                            break
+                        sr_seq = err_runner.step(p_act)
+                        _scan_blob(seed, f"shortcut_seq_{pname}_{idx}", _step_blob(sr_seq), tokens)
+                    # Single-step probe from initial state catches precondition-failure error leaks.
+                    for idx, p_act in enumerate(actions):
+                        err_runner.reset(seed, difficulty=difficulty)
+                        sr_iso = err_runner.step(p_act)
+                        _scan_blob(seed, f"shortcut_{pname}_{idx}", _step_blob(sr_iso), tokens)
             except Exception as exc:
                 errors.append({"seed": seed, "error": f"{type(exc).__name__}: {exc}"})
 
@@ -644,7 +664,7 @@ class QualityGate:
         plugin: VerticalPlugin,
         difficulty: int,
         baseline_agent: PolicyAgent,
-    ) -> tuple[DifficultyCalibration, GateCheckResult]:
+    ) -> tuple[DifficultyCalibration | None, GateCheckResult]:
         total_rollouts = 0
         total_passes = 0
         n = self._config.rollouts_per_seed
@@ -652,19 +672,27 @@ class QualityGate:
         per_seed_rates: dict[int, float] = {}
         per_seed_pass_at_k: dict[int, list[float]] = {k: [] for k in valid_ks}
 
-        for seed in self._config.calibration_seeds:
-            seed_passes = 0
-            for rollout_idx in range(n):
-                runner = EnvRunner(plugin)
-                runner.reset(seed, difficulty=difficulty)
-                trace = baseline_agent.run_episode(runner, rollout_idx=rollout_idx)
-                if trace.verification and trace.verification.passed:
-                    seed_passes += 1
-            total_rollouts += n
-            total_passes += seed_passes
-            per_seed_rates[seed] = seed_passes / n
-            for k in valid_ks:
-                per_seed_pass_at_k[k].append(estimate_pass_at_k(n, seed_passes, k))
+        try:
+            for seed in self._config.calibration_seeds:
+                seed_passes = 0
+                for rollout_idx in range(n):
+                    runner = EnvRunner(plugin)
+                    runner.reset(seed, difficulty=difficulty)
+                    trace = baseline_agent.run_episode(runner, rollout_idx=rollout_idx)
+                    if trace.verification and trace.verification.passed:
+                        seed_passes += 1
+                total_rollouts += n
+                total_passes += seed_passes
+                per_seed_rates[seed] = seed_passes / n
+                for k in valid_ks:
+                    per_seed_pass_at_k[k].append(estimate_pass_at_k(n, seed_passes, k))
+        except Exception as exc:
+            return None, GateCheckResult(
+                gate_id="difficulty_calibration",
+                passed=False,
+                summary=f"Difficulty calibration failed with {type(exc).__name__}: {exc}",
+                details={"error": f"{type(exc).__name__}: {exc}"},
+            )
 
         avg_pass_rate = total_passes / total_rollouts if total_rollouts > 0 else 0.0
         agg_pass_at_k = {

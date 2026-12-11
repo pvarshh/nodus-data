@@ -13,6 +13,7 @@ import ast
 import dis
 import functools
 import inspect
+import sys
 import textwrap
 from dataclasses import dataclass
 from typing import Any
@@ -529,6 +530,33 @@ def _is_mutable_default_expr(node: ast.AST | None) -> bool:
     return False
 
 
+def _audit_direct_try_swallowing(
+    body: list[ast.stmt],
+    local_consts: dict[str, Any],
+    findings: list[StaticAuditFinding],
+) -> None:
+    """Audit Try/TryStar handlers directly inside a scope using that scope's local_consts."""
+    try_types = (ast.Try, getattr(ast, "TryStar", ast.Try))
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, try_types):
+                _audit_exception_swallowing(stmt, local_consts, findings)
+                for handler in stmt.handlers:
+                    _visit(handler.body)
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(body)
+
+
 def _audit_function_hardcoded_success(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     findings: list[StaticAuditFinding],
@@ -551,6 +579,7 @@ def _audit_function_hardcoded_success(
     param_names = {a.arg for a in all_args if a.arg not in {"self", "cls"}}
 
     local_consts = _collect_local_consts(non_doc_body)
+    _audit_direct_try_swallowing(non_doc_body, local_consts, findings)
     returns = _collect_direct_returns(non_doc_body)
     if not returns:
         return
@@ -768,6 +797,9 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
     # Fixpoint resolve stored aliases.
     for k in list(symbol_aliases.keys()):
         symbol_aliases[k] = _resolve_dotted(symbol_aliases[k])
+
+    # Audit module-level try/except blocks with module-level constants.
+    _audit_direct_try_swallowing(tree.body, _collect_local_consts(tree.body), findings)
 
     # Pass 2: audit calls, names, attributes, subscripts, mutable state, control flow, and functions.
     for node in ast.walk(tree):
@@ -1004,10 +1036,51 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
     return deduped
 
 
+def _is_hardcoded_success_const(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+        return True
+    if isinstance(val, tuple) and len(val) >= 2 and val[0] is True:
+        return True
+    return False
+
+
 def _audit_code_object(code_obj: Any, findings: list[StaticAuditFinding]) -> None:
     """Fallback bytecode audit when Python source is unavailable (e.g. exec()/REPL callables)."""
     line = getattr(code_obj, "co_firstlineno", 0) or 0
-    for instr in dis.get_instructions(code_obj):
+    instructions = list(dis.get_instructions(code_obj))
+    significant = [
+        ins for ins in instructions if ins.opname not in {"RESUME", "NOP", "CACHE", "PRECALL"}
+    ]
+    co_name = getattr(code_obj, "co_name", "") or ""
+    has_params = (
+        getattr(code_obj, "co_argcount", 0)
+        + getattr(code_obj, "co_kwonlyargcount", 0)
+        + getattr(code_obj, "co_posonlyargcount", 0)
+    ) > 0
+    is_verifier_fn = (
+        co_name == "<lambda>"
+        or co_name in _VERIFIER_FUNC_NAMES
+        or co_name.startswith(("_check_", "check_", "verify_", "evaluate_", "score_"))
+    )
+    if (
+        (has_params or is_verifier_fn)
+        and len(significant) == 2
+        and significant[0].opname == "LOAD_CONST"
+        and significant[1].opname == "RETURN_VALUE"
+        and _is_hardcoded_success_const(significant[0].argval)
+    ):
+        findings.append(
+            StaticAuditFinding(
+                "HARDCODED_SUCCESS",
+                "error",
+                line,
+                f"Callable '{co_name}' unconditionally returns a hardcoded success constant ({significant[0].argval!r}).",
+            )
+        )
+
+    for instr in instructions:
         op = instr.opname
         arg = instr.argval
         if op == "IMPORT_NAME" and isinstance(arg, str):
@@ -1054,30 +1127,154 @@ def _audit_code_object(code_obj: Any, findings: list[StaticAuditFinding]) -> Non
             _audit_code_object(const, findings)
 
 
+def _fallback_bytecode_audit(target: Any, findings: list[StaticAuditFinding]) -> None:
+    code_obj = getattr(target, "__code__", None)
+    if code_obj is not None:
+        _audit_code_object(code_obj, findings)
+    elif inspect.isclass(target):
+        for _, member in inspect.getmembers(target, predicate=inspect.isfunction):
+            if getattr(member, "__code__", None) is not None:
+                _audit_code_object(member.__code__, findings)
+
+
 def _audit_single_target(target: Any, findings: list[StaticAuditFinding]) -> None:
     try:
         source = inspect.getsource(target)
     except (OSError, TypeError):
-        code_obj = getattr(target, "__code__", None)
-        if code_obj is not None:
-            _audit_code_object(code_obj, findings)
-        elif inspect.isclass(target):
-            for _, member in inspect.getmembers(target, predicate=inspect.isfunction):
-                if getattr(member, "__code__", None) is not None:
-                    _audit_code_object(member.__code__, findings)
+        _fallback_bytecode_audit(target, findings)
         return
     try:
         findings.extend(audit_verifier_source(source))
     except SyntaxError:
         idx = source.find("lambda")
         if idx != -1:
-            snippet = source[idx:].strip().rstrip(",)")
-            try:
-                findings.extend(audit_verifier_source(f"_anon = {snippet}\n"))
-            except SyntaxError:
-                code_obj = getattr(target, "__code__", None)
-                if code_obj is not None:
-                    _audit_code_object(code_obj, findings)
+            candidate = source[idx:].strip()
+            for _ in range(16):
+                try:
+                    findings.extend(audit_verifier_source(f"_anon = {candidate}\n"))
+                    return
+                except SyntaxError:
+                    if candidate and candidate[-1] in ",)]}":
+                        candidate = candidate[:-1].rstrip()
+                    else:
+                        break
+        _fallback_bytecode_audit(target, findings)
+
+
+_SAFE_THIRD_PARTY_ROOTS: frozenset[str] = frozenset(
+    {"pydantic", "pydantic_core", "jsonschema", "typing_extensions", "referencing", "attrs"}
+)
+_POSIX_OS_MODULES: frozenset[str] = frozenset({"posix", "nt"})
+
+
+def _extract_global_loads(code_obj: Any) -> set[str]:
+    """Collect exact global symbol names loaded via LOAD_GLOBAL (including nested code objects)."""
+    names: set[str] = set()
+    for instr in dis.get_instructions(code_obj):
+        if instr.opname == "LOAD_GLOBAL" and isinstance(instr.argval, str):
+            names.add(instr.argval)
+    for const in getattr(code_obj, "co_consts", ()):
+        if inspect.iscode(const):
+            names.update(_extract_global_loads(const))
+    return names
+
+
+def _check_runtime_policy(item: Any, findings: list[StaticAuditFinding]) -> bool:
+    """Flag forbidden modules, builtins, or callables imported at module scope or captured in closures."""
+    if inspect.ismodule(item):
+        mod_name = getattr(item, "__name__", "") or ""
+        root = mod_name.split(".")[0]
+        if mod_name in _FORBIDDEN_SUBMODULE_IMPORTS:
+            rule_id, msg = _FORBIDDEN_SUBMODULE_IMPORTS[mod_name]
+            findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            return True
+        if root in _FORBIDDEN_IMPORTS:
+            rule_id, msg = _FORBIDDEN_IMPORTS[root]
+            findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            return True
+        if root in _POSIX_OS_MODULES:
+            findings.append(
+                StaticAuditFinding(
+                    "NO_FILESYSTEM_IO",
+                    "error",
+                    0,
+                    f"OS/filesystem module '{mod_name}' is forbidden in deterministic verifiers.",
+                )
+            )
+            return True
+        return False
+
+    if callable(item):
+        obj_name = getattr(item, "__name__", "") or ""
+        qualname = getattr(item, "__qualname__", "") or ""
+        mod_name = getattr(item, "__module__", None)
+        if not mod_name:
+            bound_self = getattr(item, "__self__", None)
+            if bound_self is not None:
+                mod_name = getattr(bound_self, "__module__", None)
+        mod_name = mod_name or ""
+        root = mod_name.split(".")[0] if mod_name else ""
+
+        if mod_name == "builtins":
+            if obj_name in _FORBIDDEN_DIRECT_CALLS:
+                rule_id, msg = _FORBIDDEN_DIRECT_CALLS[obj_name]
+                findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+                return True
+            if obj_name in _FORBIDDEN_BARE_BUILTIN_LOADS:
+                rule_id, msg = _FORBIDDEN_BARE_BUILTIN_LOADS[obj_name]
+                findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+                return True
+            return False
+
+        if mod_name in _FORBIDDEN_SUBMODULE_IMPORTS:
+            rule_id, msg = _FORBIDDEN_SUBMODULE_IMPORTS[mod_name]
+            findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            return True
+        if root in _FORBIDDEN_IMPORTS:
+            rule_id, msg = _FORBIDDEN_IMPORTS[root]
+            findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            return True
+        if root in _POSIX_OS_MODULES:
+            if obj_name in _FORBIDDEN_DIRECT_CALLS:
+                rule_id, msg = _FORBIDDEN_DIRECT_CALLS[obj_name]
+                findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            else:
+                findings.append(
+                    StaticAuditFinding(
+                        "NO_FILESYSTEM_IO",
+                        "error",
+                        0,
+                        f"OS callable '{mod_name}.{obj_name}' is forbidden in deterministic verifiers.",
+                    )
+                )
+            return True
+        if root == "datetime" and (
+            obj_name in _CLOCK_FUNCS or qualname.split(".")[-1] in _CLOCK_FUNCS
+        ):
+            findings.append(
+                StaticAuditFinding(
+                    "NON_DETERMINISTIC_CLOCK",
+                    "error",
+                    0,
+                    f"Wall-clock callable '{mod_name}.{qualname or obj_name}' breaks verifier determinism.",
+                )
+            )
+            return True
+        if root == "uuid" and obj_name in {"uuid1", "uuid4", "uuid6", "uuid7", "uuid8", "getnode"}:
+            findings.append(
+                StaticAuditFinding(
+                    "NO_RANDOM",
+                    "error",
+                    0,
+                    f"Non-deterministic UUID callable '{mod_name}.{obj_name}' breaks verifier determinism.",
+                )
+            )
+            return True
+        if root == "operator" and obj_name in {"attrgetter", "methodcaller"}:
+            rule_id, msg = _FORBIDDEN_DIRECT_CALLS[obj_name]
+            findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
+            return True
+    return False
 
 
 def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
@@ -1088,6 +1285,18 @@ def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
     def _is_framework_internal(mod_name: str) -> bool:
         return mod_name.startswith(("env_factory.verifier.", "env_factory.core."))
 
+    def _is_safe_library_module(mod_name: str) -> bool:
+        if not mod_name:
+            return False
+        if _is_framework_internal(mod_name):
+            return True
+        root = mod_name.split(".")[0]
+        if root in _SAFE_THIRD_PARTY_ROOTS:
+            return True
+        if root in sys.stdlib_module_names and root not in _FORBIDDEN_IMPORTS and root not in _POSIX_OS_MODULES:
+            return True
+        return False
+
     def _walk_obj(item: Any) -> None:
         if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
             return
@@ -1095,6 +1304,9 @@ def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
         if oid in visited:
             return
         visited.add(oid)
+
+        if _check_runtime_policy(item, findings):
+            return
 
         if isinstance(item, functools.partial):
             _walk_obj(item.func)
@@ -1114,43 +1326,93 @@ def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
                 _walk_obj(v)
             return
 
-        if inspect.ismodule(item) or inspect.isclass(item) or inspect.isfunction(item) or inspect.ismethod(item):
+        if inspect.ismodule(item):
+            mod_name = getattr(item, "__name__", "") or ""
+            if not _is_safe_library_module(mod_name):
+                _audit_single_target(item, findings)
+            return
+
+        if inspect.isclass(item):
+            mod_name = getattr(item, "__module__", "") or ""
+            if _is_safe_library_module(mod_name):
+                return
+            _audit_single_target(item, findings)
+            for base in item.__mro__[1:]:
+                if base is object:
+                    continue
+                base_mod = getattr(base, "__module__", "") or ""
+                if not _is_safe_library_module(base_mod):
+                    _walk_obj(base)
+            for member in item.__dict__.values():
+                if isinstance(member, (staticmethod, classmethod)):
+                    _walk_obj(member.__func__)
+                elif isinstance(member, property):
+                    _walk_obj(member.fget)
+                    _walk_obj(member.fset)
+                    _walk_obj(member.fdel)
+                elif inspect.isfunction(member) or inspect.isclass(member) or inspect.ismodule(member):
+                    _walk_obj(member)
+            return
+
+        if inspect.isfunction(item) or inspect.ismethod(item):
             target = item.__func__ if inspect.ismethod(item) else item
             mod_name = getattr(target, "__module__", "") or ""
-            if not _is_framework_internal(mod_name):
-                _audit_single_target(target, findings)
+            if _is_safe_library_module(mod_name):
+                return
+            _audit_single_target(target, findings)
 
-            # Inspect closure freevars and same-module helper functions referenced by user callables.
-            if inspect.isfunction(target):
-                if target.__closure__:
-                    for cell in target.__closure__:
-                        try:
-                            val = cell.cell_contents
-                        except ValueError:
-                            continue
-                        _walk_obj(val)
-                fn_globals = getattr(target, "__globals__", {})
-                fn_mod = getattr(target, "__module__", None)
-                if fn_mod and not _is_framework_internal(fn_mod):
-                    for name in target.__code__.co_names:
-                        ref = fn_globals.get(name)
-                        if inspect.isfunction(ref) and getattr(ref, "__module__", None) == fn_mod:
-                            _walk_obj(ref)
+            if target.__closure__:
+                for cell in target.__closure__:
+                    try:
+                        val = cell.cell_contents
+                    except ValueError:
+                        continue
+                    _walk_obj(val)
+            if target.__defaults__:
+                for dval in target.__defaults__:
+                    _walk_obj(dval)
+            if target.__kwdefaults__:
+                for dval in target.__kwdefaults__.values():
+                    _walk_obj(dval)
+
+            fn_globals = getattr(target, "__globals__", {})
+            code_obj = getattr(target, "__code__", None)
+            if code_obj is not None and fn_globals:
+                for gname in _extract_global_loads(code_obj):
+                    if gname in fn_globals:
+                        _walk_obj(fn_globals[gname])
+            return
+
+        if inspect.isbuiltin(item) or inspect.isroutine(item):
             return
 
         # Instance object (e.g., CompositeVerifier, custom Verifier, DeterministicCheck, or callable object).
         cls = item.__class__
         cls_mod = cls.__module__ or ""
-        if not _is_framework_internal(cls_mod):
+        if not _is_safe_library_module(cls_mod):
             _walk_obj(cls)
 
-        # Traverse all instance attributes so custom wrappers cannot hide evil callables under arbitrary names.
+        # Traverse all instance attributes (both __dict__ and __slots__) so wrappers cannot hide callables.
         try:
             inst_dict = vars(item)
         except TypeError:
             inst_dict = {}
         for attr_val in inst_dict.values():
             _walk_obj(attr_val)
+
+        for base in cls.__mro__:
+            slots = base.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for slot_name in slot_names:
+                if slot_name in {"__dict__", "__weakref__"}:
+                    continue
+                try:
+                    sval = getattr(item, slot_name)
+                except AttributeError:
+                    continue
+                _walk_obj(sval)
 
     _walk_obj(obj)
 
