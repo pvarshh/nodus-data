@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ctypes
+import functools
 import json
 import math
+import os
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from env_factory.adapters.mcp_adapter import MCPToolBridge
@@ -235,6 +238,16 @@ class _WSStepMessage(BaseModel):
 
     type: Literal["step"] = "step"
     data: dict[str, Any]
+    timeout_s: float | None = Field(default=None, gt=0)
+
+    @field_validator("timeout_s", mode="before")
+    @classmethod
+    def _reject_bool_or_nonfinite_timeout(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("timeout_s must be a positive number, not bool")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError("timeout_s must be finite")
+        return v
 
 
 class _WSStateMessage(BaseModel):
@@ -280,6 +293,101 @@ class _SessionCapacityError(Exception):
         )
 
 
+class _StepTimeoutInterrupt(BaseException):
+    """Internal asynchronous exception injected into a timed-out step worker thread."""
+
+
+class _StepTimeoutError(TimeoutError):
+    """Raised when synchronous step execution exceeds the requested timeout_s."""
+
+    def __init__(self, timeout_s: float) -> None:
+        self.timeout_s = timeout_s
+        super().__init__(f"Step execution timed out after {timeout_s}s.")
+
+
+class _SessionConflictError(RuntimeError):
+    """Raised when session state is modified concurrently during an isolated timed step."""
+
+
+def _validate_timeout_s(timeout_s: float | None) -> float | None:
+    if timeout_s is None:
+        return None
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError("timeout_s must be a finite positive float or None")
+    return float(timeout_s)
+
+
+def _interrupt_worker_thread(tid: int) -> None:
+    """Best-effort CPython async exception injection to abort a timed-out Python step thread."""
+    try:
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(tid),
+            ctypes.py_object(_StepTimeoutInterrupt),
+        )
+        if res > 1:
+            # Per CPython C-API contract, roll back if multiple thread states were matched.
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(tid), None)
+    except Exception:
+        pass
+
+
+def _run_step_on_worker_with_deadline(
+    worker_runner: EnvRunner,
+    env_action: Action,
+    *,
+    deadline: float,
+    timeout_s: float,
+) -> StepResult:
+    """Execute worker_runner.step(env_action) in a daemon thread with strict deadline enforcement."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _StepTimeoutError(timeout_s)
+
+    started_evt = threading.Event()
+    done_evt = threading.Event()
+    result_box: list[StepResult] = []
+    error_box: list[BaseException] = []
+    tid_box: list[int] = []
+
+    def _target() -> None:
+        tid_box.append(threading.get_ident())
+        started_evt.set()
+        try:
+            result_box.append(worker_runner.step(env_action))
+        except _StepTimeoutInterrupt:
+            pass
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done_evt.set()
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        started_evt.wait(timeout=remaining)
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        done_evt.wait(timeout=remaining)
+
+    if not done_evt.is_set():
+        if tid_box:
+            _interrupt_worker_thread(tid_box[0])
+        raise _StepTimeoutError(timeout_s)
+
+    if error_box:
+        raise error_box[0]
+    if not result_box:
+        raise _StepTimeoutError(timeout_s)
+    return result_box[0]
+
+
 @dataclass
 class _SessionSlot:
     runner: EnvRunner
@@ -289,6 +397,7 @@ class _SessionSlot:
     episode_id: str | None = None
     has_reset: bool = False
     pinned: bool = False
+    generation: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +536,9 @@ def create_openenv_app(
     session_ttl_seconds: float | None = 3600.0,
     max_payload_bytes: int = 1_048_576,
     mode: Literal["simulation", "production"] = "simulation",
+    enable_web_interface: bool | None = None,
+    gradio_builder: Callable[..., Any] | None = None,
+    title_override: str | None = None,
 ) -> FastAPI:
     """Create a thread-safe, bounded-memory, OpenEnv wire-compatible FastAPI service.
 
@@ -457,6 +569,15 @@ def create_openenv_app(
         raise ValueError("max_payload_bytes must be an int >= 1024")
     if mode not in ("simulation", "production"):
         raise ValueError(f"Invalid mode: '{mode}'. Must be 'simulation' or 'production'.")
+    if enable_web_interface is not None and not isinstance(enable_web_interface, bool):
+        raise ValueError("enable_web_interface must be a bool or None")
+    resolved_web_ui = (
+        enable_web_interface
+        if enable_web_interface is not None
+        else os.getenv("ENABLE_WEB_INTERFACE", "false").strip().lower() in ("true", "1", "yes")
+    )
+    if resolved_web_ui and mode != "simulation":
+        raise ValueError("enable_web_interface=True is only supported in mode='simulation'.")
 
     spec = plugin.world_spec()
     min_difficulty, max_difficulty = spec.difficulty_range
@@ -489,6 +610,16 @@ def create_openenv_app(
                     status_code=413,
                     content={"detail": f"Request payload exceeds limit of {max_payload_bytes} bytes."},
                 )
+        path = request.url.path
+        if resolved_web_ui and (
+            path == "/web"
+            or (
+                path.startswith("/web/")
+                and path not in ("/web/reset", "/web/step", "/web/state", "/web/metadata")
+            )
+        ):
+            # Preserve intact ASGI receive stream for the mounted Gradio sub-application.
+            return await call_next(request)
         chunks: list[bytes] = []
         total_bytes = 0
         async for chunk in request.stream():
@@ -611,6 +742,7 @@ def create_openenv_app(
                 raise
             slot.episode_id = episode_id
             slot.has_reset = True
+            slot.generation += 1
             return _serialize_reset_response(
                 obs,
                 session_id=sid,
@@ -621,10 +753,62 @@ def create_openenv_app(
                 difficulty=difficulty,
             )
 
+    def _run_env_action_on_slot(
+        slot: _SessionSlot,
+        env_action: Action,
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[StepResult, str | None]:
+        validated_timeout = _validate_timeout_s(timeout_s)
+        if validated_timeout is None:
+            with slot.lock:
+                res = slot.runner.step(env_action)
+                slot.generation += 1
+                return res, slot.episode_id
+
+        deadline = time.monotonic() + validated_timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not slot.lock.acquire(timeout=remaining):
+            raise _StepTimeoutError(validated_timeout)
+        try:
+            if not slot.has_reset:
+                raise RuntimeError("EnvRunner.reset() must be called before step().")
+            if slot.runner.is_done:
+                raise RuntimeError("Episode is already done; call reset() or restore().")
+            worker_runner = slot.runner.clone()
+            expected_gen = slot.generation
+            ep_id = slot.episode_id
+        finally:
+            slot.lock.release()
+
+        res = _run_step_on_worker_with_deadline(
+            worker_runner,
+            env_action,
+            deadline=deadline,
+            timeout_s=validated_timeout,
+        )
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not slot.lock.acquire(timeout=remaining):
+            raise _StepTimeoutError(validated_timeout)
+        try:
+            if slot.generation != expected_gen:
+                raise _SessionConflictError(
+                    "Session state changed concurrently while timed step was executing."
+                )
+            slot.runner = worker_runner
+            slot.bridge = MCPToolBridge(worker_runner)
+            slot.generation += 1
+            return res, ep_id
+        finally:
+            slot.lock.release()
+
     def _execute_step_on_slot(
         sid: str,
         slot: _SessionSlot,
         action_obj: OpenEnvToolAction | OpenEnvListToolsAction | OpenEnvCallToolAction,
+        *,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if isinstance(action_obj, OpenEnvListToolsAction):
             return {
@@ -659,40 +843,41 @@ def create_openenv_app(
                     "done": False,
                 }
             is_terminal = tool_name == "submit" and "submit" not in tool_map
-            with slot.lock:
-                res = slot.runner.step(
-                    Action(
-                        tool=tool_name,
-                        arguments=copy.deepcopy(action_obj.arguments),
-                        is_terminal=is_terminal,
-                    )
-                )
-                payload = {
-                    "observation": res.observation.model_dump(mode="json"),
-                    "reward": float(res.reward),
-                    "terminated": res.terminated,
-                    "truncated": res.truncated,
-                    "verification": res.verification.model_dump(mode="json")
-                    if res.verification is not None
-                    else None,
-                }
-                return {
-                    "observation": {
-                        "tool_name": tool_name,
-                        "result": payload,
-                        "error": None,
-                        "metadata": {
-                            "session_id": sid,
-                            "episode_id": slot.episode_id,
-                            "terminated": res.terminated,
-                            "truncated": res.truncated,
-                            "info": res.info,
-                            "verification": payload["verification"],
-                        },
+            res, ep_id = _run_env_action_on_slot(
+                slot,
+                Action(
+                    tool=tool_name,
+                    arguments=copy.deepcopy(action_obj.arguments),
+                    is_terminal=is_terminal,
+                ),
+                timeout_s=timeout_s,
+            )
+            payload = {
+                "observation": res.observation.model_dump(mode="json"),
+                "reward": float(res.reward),
+                "terminated": res.terminated,
+                "truncated": res.truncated,
+                "verification": res.verification.model_dump(mode="json")
+                if res.verification is not None
+                else None,
+            }
+            return {
+                "observation": {
+                    "tool_name": tool_name,
+                    "result": payload,
+                    "error": None,
+                    "metadata": {
+                        "session_id": sid,
+                        "episode_id": ep_id,
+                        "terminated": res.terminated,
+                        "truncated": res.truncated,
+                        "info": res.info,
+                        "verification": payload["verification"],
                     },
-                    "reward": float(res.reward),
-                    "done": bool(res.terminated or res.truncated),
-                }
+                },
+                "reward": float(res.reward),
+                "done": bool(res.terminated or res.truncated),
+            }
 
         # Standard OpenEnvToolAction
         is_terminal = (
@@ -700,16 +885,17 @@ def create_openenv_app(
             if action_obj.is_terminal is not None
             else (action_obj.tool == "submit" and "submit" not in tool_map)
         )
-        with slot.lock:
-            res = slot.runner.step(
-                Action(
-                    tool=action_obj.tool,
-                    arguments=copy.deepcopy(action_obj.arguments),
-                    thought=action_obj.thought,
-                    is_terminal=is_terminal,
-                )
-            )
-            return _serialize_step_response(res, session_id=sid, episode_id=slot.episode_id)
+        res, ep_id = _run_env_action_on_slot(
+            slot,
+            Action(
+                tool=action_obj.tool,
+                arguments=copy.deepcopy(action_obj.arguments),
+                thought=action_obj.thought,
+                is_terminal=is_terminal,
+            ),
+            timeout_s=timeout_s,
+        )
+        return _serialize_step_response(res, session_id=sid, episode_id=ep_id)
 
     def _handle_jsonrpc_mcp(
         rpc_req: _JsonRpcRequest,
@@ -847,10 +1033,12 @@ def create_openenv_app(
                     active_slot.runner.reset(0, difficulty=min_difficulty)
                     active_slot.episode_id = active_slot.episode_id or uuid.uuid4().hex
                     active_slot.has_reset = True
+                    active_slot.generation += 1
                 try:
                     call_res = active_slot.bridge.call_tool(tool_name, arguments)
                 except (RuntimeError, ValueError, ValidationError) as exc:
                     return _jsonrpc_error(-32603, str(exc), request_id=req_id)
+                active_slot.generation += 1
                 res_dump = call_res.model_dump(mode="json")
                 res_dump["data"] = res_dump.get("structured_content")
                 return _jsonrpc_success(res_dump, req_id)
@@ -910,7 +1098,7 @@ def create_openenv_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         @app.post("/step", response_model=OpenEnvStepResponse, tags=["Environment Control"])
-        def post_step(
+        async def post_step(
             req: OpenEnvStepRequest,
             x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
             session_id: str | None = Query(default=None),
@@ -935,7 +1123,17 @@ def create_openenv_app(
 
             slot = _require_existing_slot(sid)
             try:
-                return _execute_step_on_slot(sid, slot, action_obj)
+                return await asyncio.to_thread(
+                    _execute_step_on_slot,
+                    sid,
+                    slot,
+                    action_obj,
+                    timeout_s=req.timeout_s,
+                )
+            except _StepTimeoutError as exc:
+                raise HTTPException(status_code=504, detail=str(exc)) from exc
+            except _SessionConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except (RuntimeError, ValueError, ValidationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1043,7 +1241,7 @@ def create_openenv_app(
                 _destroy_slot(ws_sid)
             try:
                 await websocket.close()
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect):
                 pass
 
     # -----------------------------------------------------------------------
@@ -1095,7 +1293,11 @@ def create_openenv_app(
                         ws_msg_step = _WSStepMessage.model_validate(message_dict)
                         action_obj = _parse_openenv_action(ws_msg_step.data)
                         data = await asyncio.to_thread(
-                            _execute_step_on_slot, ws_sid, ws_slot, action_obj
+                            _execute_step_on_slot,
+                            ws_sid,
+                            ws_slot,
+                            action_obj,
+                            timeout_s=ws_msg_step.timeout_s,
                         )
                         response = {"type": "observation", "data": data}
 
@@ -1169,7 +1371,7 @@ def create_openenv_app(
                 _destroy_slot(ws_sid)
             try:
                 await websocket.close()
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect):
                 pass
 
     # -----------------------------------------------------------------------
@@ -1258,6 +1460,7 @@ def create_openenv_app(
                     obs = slot.runner.restore(snapshot)
                 except (RuntimeError, ValueError, ValidationError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+                slot.generation += 1
                 return {"observation": obs.model_dump()}
 
     @app.get("/mcp/tools", tags=["MCP"])
@@ -1285,6 +1488,536 @@ def create_openenv_app(
                 res = slot.bridge.call_tool(req.name, req.arguments)
             except (RuntimeError, ValueError, ValidationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            slot.generation += 1
             return res.model_dump(mode="json")
 
+    if resolved_web_ui:
+        app = _mount_gradio_web_interface(
+            app,
+            plugin,
+            gradio_builder=gradio_builder,
+            title_override=title_override,
+        )
+
     return app
+
+
+# ---------------------------------------------------------------------------
+# Native openenv-core Environment Subclass & Optional Gradio /web Interface
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=1)
+def _load_openenv_core_classes() -> tuple[type[Any], type[Any], type[Any], type[Any]]:
+    """Lazily import openenv-core and construct native Environment/Action/Observation/State classes."""
+    try:
+        from openenv.core.env_server.interfaces import Environment as OEEnvironment
+        from openenv.core.env_server.mcp_types import (
+            CallToolAction,
+            CallToolObservation,
+            ListToolsAction,
+            ListToolsObservation,
+            Tool,
+            ToolError,
+            ToolErrorType,
+        )
+        from openenv.core.env_server.types import (
+            Action as OEAction,
+            EnvironmentMetadata,
+            Observation as OEObservation,
+            State as OEState,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "openenv-core is required for native OpenEnv Environment subclasses and the "
+            "Gradio /web interface. Install with: pip install 'env-factory[openenv]'"
+        ) from exc
+
+    class EnvFactoryAction(OEAction):
+        """Native openenv-core Action model for EnvFactory vertical plugins."""
+
+        tool: str = Field(
+            ...,
+            min_length=1,
+            description="Name of the domain tool to invoke, or 'submit'.",
+        )
+        arguments: dict[str, Any] = Field(
+            default_factory=dict,
+            description="JSON object of arguments matching the tool's input schema.",
+        )
+        thought: str | None = Field(
+            default=None,
+            description="Optional agent reasoning trace.",
+        )
+        is_terminal: bool = Field(
+            default=False,
+            description="Whether this action terminates the episode.",
+        )
+
+        @field_validator("arguments", mode="before")
+        @classmethod
+        def _parse_arguments(cls, v: Any) -> Any:
+            if v is None:
+                return {}
+            if isinstance(v, str):
+                text = v.strip()
+                if not text:
+                    return {}
+                parsed = json.loads(text, parse_constant=_reject_nonfinite_json)
+                if not isinstance(parsed, dict):
+                    raise ValueError("arguments JSON string must decode to a JSON object")
+                return parsed
+            return v
+
+        @field_validator("is_terminal", mode="before")
+        @classmethod
+        def _validate_terminal_flag(cls, v: Any) -> Any:
+            if v is None:
+                return False
+            if not isinstance(v, bool):
+                raise ValueError("is_terminal must be a boolean")
+            return v
+
+    class EnvFactoryObservation(OEObservation):
+        """Native openenv-core Observation model for EnvFactory vertical plugins."""
+
+        step_index: int = Field(default=0, ge=0)
+        message: str = ""
+        tool_result: dict[str, Any] | None = None
+        visible_state: dict[str, Any] = Field(default_factory=dict)
+        available_tools: list[str] = Field(default_factory=list)
+        error: str | None = None
+
+    class EnvFactoryState(OEState):
+        """Native openenv-core State model carrying EnvFactory snapshot metadata."""
+
+        model_config = ConfigDict(extra="allow", validate_assignment=True, arbitrary_types_allowed=True)
+
+    class EnvFactoryOpenEnvEnvironment(OEEnvironment):
+        """Concrete openenv.core.env_server.Environment wrapping any EnvFactory VerticalPlugin."""
+
+        SUPPORTS_CONCURRENT_SESSIONS = True
+        action_cls = EnvFactoryAction
+        observation_cls = EnvFactoryObservation
+        state_cls = EnvFactoryState
+
+        def __init__(
+            self,
+            plugin: VerticalPlugin,
+            *,
+            default_difficulty: int | None = None,
+            default_seed: int = 0,
+        ) -> None:
+            super().__init__()
+            if isinstance(default_seed, bool) or not isinstance(default_seed, int):
+                raise TypeError("default_seed must be an int")
+            spec = plugin.world_spec()
+            min_d, max_d = spec.difficulty_range
+            resolved_diff = min_d if default_difficulty is None else default_difficulty
+            if isinstance(resolved_diff, bool) or not isinstance(resolved_diff, int):
+                raise TypeError("default_difficulty must be an int or None")
+            if not (min_d <= resolved_diff <= max_d):
+                raise ValueError(
+                    f"default_difficulty={resolved_diff} out of WorldSpec range [{min_d}, {max_d}]"
+                )
+            self._plugin = plugin
+            self._spec = spec
+            self._tool_map = spec.tool_map()
+            self._default_seed = default_seed
+            self._default_difficulty = resolved_diff
+            self._runner = EnvRunner(plugin)
+            self._static_mcp_tools = MCPToolBridge(self._runner).list_tools().model_dump(mode="json")
+            self._valid_tool_names = {t["name"] for t in self._static_mcp_tools.get("tools", [])}
+            self._lock = threading.RLock()
+            self._episode_id: str | None = None
+            self._has_reset: bool = False
+            self._generation: int = 0
+
+        def reset(
+            self,
+            seed: int | None = None,
+            episode_id: str | None = None,
+            difficulty: int | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            resolved_seed = self._default_seed if seed is None else seed
+            resolved_diff = self._default_difficulty if difficulty is None else difficulty
+            if isinstance(resolved_seed, bool) or not isinstance(resolved_seed, int):
+                raise ValueError("seed must be an integer, not bool")
+            if isinstance(resolved_diff, bool) or not isinstance(resolved_diff, int):
+                raise ValueError("difficulty must be an integer, not bool")
+            ep_id = episode_id if episode_id is not None else uuid.uuid4().hex
+            with self._lock:
+                obs = self._runner.reset(resolved_seed, difficulty=resolved_diff)
+                self._episode_id = ep_id
+                self._has_reset = True
+                self._generation += 1
+                meta = {
+                    "episode_id": ep_id,
+                    "task_id": self._runner.current_task.task_id,
+                    "state_hash": self._runner.current_world.state_hash,
+                    "seed": resolved_seed,
+                    "difficulty": resolved_diff,
+                }
+                return EnvFactoryObservation(
+                    step_index=obs.step_index,
+                    message=obs.message,
+                    tool_result=copy.deepcopy(obs.tool_result),
+                    visible_state=copy.deepcopy(obs.visible_state),
+                    available_tools=list(obs.available_tools),
+                    error=obs.error,
+                    done=bool(obs.done),
+                    reward=None,
+                    metadata=meta,
+                )
+
+        def _execute_action(
+            self,
+            env_action: Action,
+            timeout_s: float | None,
+        ) -> tuple[StepResult, str | None]:
+            validated_timeout = _validate_timeout_s(timeout_s)
+            if validated_timeout is None:
+                with self._lock:
+                    res = self._runner.step(env_action)
+                    self._generation += 1
+                    return res, self._episode_id
+
+            deadline = time.monotonic() + validated_timeout
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise _StepTimeoutError(validated_timeout)
+            try:
+                if not self._has_reset:
+                    raise RuntimeError("EnvRunner.reset() must be called before step().")
+                if self._runner.is_done:
+                    raise RuntimeError("Episode is already done; call reset() or restore().")
+                worker_runner = self._runner.clone()
+                expected_gen = self._generation
+                ep_id = self._episode_id
+            finally:
+                self._lock.release()
+
+            res = _run_step_on_worker_with_deadline(
+                worker_runner,
+                env_action,
+                deadline=deadline,
+                timeout_s=validated_timeout,
+            )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise _StepTimeoutError(validated_timeout)
+            try:
+                if self._generation != expected_gen:
+                    raise _SessionConflictError(
+                        "Environment state changed concurrently while timed step was executing."
+                    )
+                self._runner = worker_runner
+                self._generation += 1
+                return res, ep_id
+            finally:
+                self._lock.release()
+
+        def step(
+            self,
+            action: Any,
+            timeout_s: float | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            if isinstance(action, ListToolsAction):
+                tools = [
+                    Tool(
+                        name=t.get("name", ""),
+                        description=t.get("description") or "",
+                        input_schema=copy.deepcopy(t.get("inputSchema") or {}),
+                    )
+                    for t in self._static_mcp_tools.get("tools", [])
+                ]
+                return ListToolsObservation(
+                    tools=tools,
+                    done=False,
+                    reward=None,
+                    metadata={"episode_id": self._episode_id},
+                )
+
+            if isinstance(action, CallToolAction):
+                tool_name = action.tool_name
+                if tool_name not in self._valid_tool_names:
+                    return CallToolObservation(
+                        tool_name=tool_name,
+                        result=None,
+                        error=ToolError(
+                            error_type=ToolErrorType.TOOL_NOT_FOUND,
+                            message=(
+                                f"Unknown tool '{tool_name}'. "
+                                f"Available: {sorted(self._valid_tool_names)}"
+                            ),
+                        ),
+                        done=False,
+                        reward=0.0,
+                        metadata={"episode_id": self._episode_id},
+                    )
+                is_terminal = tool_name == "submit" and "submit" not in self._tool_map
+                res, ep_id = self._execute_action(
+                    Action(
+                        tool=tool_name,
+                        arguments=copy.deepcopy(action.arguments),
+                        is_terminal=is_terminal,
+                    ),
+                    timeout_s=timeout_s,
+                )
+                payload = {
+                    "observation": res.observation.model_dump(mode="json"),
+                    "reward": float(res.reward),
+                    "terminated": res.terminated,
+                    "truncated": res.truncated,
+                    "verification": res.verification.model_dump(mode="json")
+                    if res.verification is not None
+                    else None,
+                }
+                return CallToolObservation(
+                    tool_name=tool_name,
+                    result=payload,
+                    error=None,
+                    done=bool(res.terminated or res.truncated),
+                    reward=float(res.reward),
+                    metadata={
+                        "episode_id": ep_id,
+                        "terminated": res.terminated,
+                        "truncated": res.truncated,
+                        "info": res.info,
+                        "verification": payload["verification"],
+                    },
+                )
+
+            parsed = (
+                action
+                if isinstance(action, EnvFactoryAction)
+                else EnvFactoryAction.model_validate(action)
+            )
+            if "is_terminal" in parsed.model_fields_set:
+                is_terminal = parsed.is_terminal
+            else:
+                is_terminal = parsed.tool == "submit" and "submit" not in self._tool_map
+
+            res, ep_id = self._execute_action(
+                Action(
+                    tool=parsed.tool,
+                    arguments=copy.deepcopy(parsed.arguments),
+                    thought=parsed.thought,
+                    is_terminal=is_terminal,
+                ),
+                timeout_s=timeout_s,
+            )
+            return EnvFactoryObservation(
+                step_index=res.observation.step_index,
+                message=res.observation.message,
+                tool_result=copy.deepcopy(res.observation.tool_result),
+                visible_state=copy.deepcopy(res.observation.visible_state),
+                available_tools=list(res.observation.available_tools),
+                error=res.observation.error,
+                done=bool(res.terminated or res.truncated),
+                reward=float(res.reward),
+                metadata={
+                    "episode_id": ep_id,
+                    "terminated": res.terminated,
+                    "truncated": res.truncated,
+                    "info": res.info,
+                    "verification": res.verification.model_dump(mode="json")
+                    if res.verification is not None
+                    else None,
+                },
+            )
+
+        @property
+        def state(self) -> Any:
+            with self._lock:
+                if not self._has_reset:
+                    return EnvFactoryState(
+                        episode_id=self._episode_id,
+                        step_count=0,
+                        domain=self._spec.domain,
+                        reset=False,
+                    )
+                snap = self._runner.snapshot().model_dump(mode="json")
+                return EnvFactoryState(
+                    episode_id=self._episode_id,
+                    step_count=snap["step_index"],
+                    **snap,
+                )
+
+        def get_metadata(self) -> Any:
+            return EnvironmentMetadata(
+                name=self._spec.domain,
+                description=self._spec.description,
+                version=self._spec.version,
+            )
+
+        def close(self) -> None:
+            with self._lock:
+                self._has_reset = False
+                self._episode_id = None
+                self._generation += 1
+
+    return EnvFactoryOpenEnvEnvironment, EnvFactoryAction, EnvFactoryObservation, EnvFactoryState
+
+
+def create_openenv_environment(
+    plugin: VerticalPlugin,
+    *,
+    default_difficulty: int | None = None,
+    default_seed: int = 0,
+) -> Any:
+    """Create a native openenv.core.env_server.Environment subclass instance for a plugin.
+
+    Requires the optional openenv-core dependency (pip install 'env-factory[openenv]').
+    The returned instance can be used directly with openenv-core's HTTPEnvServer,
+    create_app, create_web_interface_app, or any OpenEnv/TRL runner expecting an
+    openenv.core.env_server.Environment subclass.
+    """
+    env_cls, _, _, _ = _load_openenv_core_classes()
+    return env_cls(
+        plugin,
+        default_difficulty=default_difficulty,
+        default_seed=default_seed,
+    )
+
+
+def create_openenv_environment_factory(
+    plugin: VerticalPlugin,
+    *,
+    default_difficulty: int | None = None,
+    default_seed: int = 0,
+) -> tuple[Callable[[], Any], type[Any], type[Any]]:
+    """Return (env_factory, action_cls, observation_cls) for openenv-core's create_app.
+
+    Validates configuration eagerly so invalid default_seed or default_difficulty
+    raises immediately rather than lazily on the first session.
+    """
+    env_cls, action_cls, observation_cls, _ = _load_openenv_core_classes()
+    probe = env_cls(
+        plugin,
+        default_difficulty=default_difficulty,
+        default_seed=default_seed,
+    )
+    probe.close()
+
+    def _factory() -> Any:
+        return env_cls(
+            plugin,
+            default_difficulty=default_difficulty,
+            default_seed=default_seed,
+        )
+
+    return _factory, action_cls, observation_cls
+
+
+def _mount_gradio_web_interface(
+    app: FastAPI,
+    plugin: VerticalPlugin,
+    *,
+    gradio_builder: Callable[..., Any] | None = None,
+    title_override: str | None = None,
+) -> FastAPI:
+    """Mount openenv-core's interactive Gradio /web UI and /web/* API routes onto app."""
+    try:
+        import gradio as gr
+        from openenv.core.env_server.gradio_theme import OPENENV_GRADIO_CSS, OPENENV_GRADIO_THEME
+        from openenv.core.env_server.gradio_ui import build_gradio_app, get_gradio_display_title
+        from openenv.core.env_server.web_interface import (
+            WebInterfaceManager,
+            _extract_action_fields,
+            _is_chat_env,
+            get_quick_start_markdown,
+            load_environment_metadata,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "openenv-core (with gradio) is required for enable_web_interface=True. "
+            "Install with: pip install 'env-factory[openenv]'"
+        ) from exc
+
+    env_factory, action_cls, observation_cls = create_openenv_environment_factory(plugin)
+    spec = plugin.world_spec()
+    metadata = load_environment_metadata(env_factory, spec.domain)
+    web_manager = WebInterfaceManager(env_factory, action_cls, observation_cls, metadata)
+
+    @app.get("/", include_in_schema=False)
+    async def web_root() -> RedirectResponse:
+        return RedirectResponse(url="/web/")
+
+    @app.get("/web", include_in_schema=False)
+    async def web_root_no_slash() -> RedirectResponse:
+        return RedirectResponse(url="/web/")
+
+    @app.get("/web/metadata", tags=["Web Interface"])
+    async def web_metadata() -> dict[str, Any]:
+        return web_manager.metadata.model_dump()
+
+    @app.websocket("/ws/ui")
+    async def websocket_ui_endpoint(websocket: WebSocket) -> None:
+        await web_manager.connect_websocket(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            await web_manager.disconnect_websocket(websocket)
+
+    @app.post("/web/reset", tags=["Web Interface"])
+    async def web_reset(request: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        return await web_manager.reset_environment(request)
+
+    @app.post("/web/step", tags=["Web Interface"])
+    async def web_step(request: dict[str, Any]) -> dict[str, Any]:
+        action_data = request.get("action", {}) if isinstance(request, dict) else {}
+        return await web_manager.step_environment(action_data)
+
+    @app.get("/web/state", tags=["Web Interface"])
+    async def web_state() -> dict[str, Any]:
+        try:
+            return web_manager.get_state()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    action_fields = _extract_action_fields(action_cls)
+    is_chat_env = _is_chat_env(action_cls)
+    quick_start_md = get_quick_start_markdown(metadata, action_cls, observation_cls)
+    display_title = title_override or get_gradio_display_title(metadata)
+    default_blocks = build_gradio_app(
+        web_manager,
+        action_fields,
+        metadata,
+        is_chat_env,
+        title=metadata.name,
+        quick_start_md=quick_start_md,
+    )
+    default_blocks.title = display_title
+    if gradio_builder is not None:
+        custom_blocks = gradio_builder(
+            web_manager,
+            action_fields,
+            metadata,
+            is_chat_env,
+            display_title,
+            quick_start_md,
+        )
+        if not isinstance(custom_blocks, gr.Blocks):
+            raise TypeError(
+                f"gradio_builder must return a gr.Blocks instance, got {type(custom_blocks).__name__}"
+            )
+        gradio_blocks = gr.TabbedInterface(
+            [default_blocks, custom_blocks],
+            tab_names=["Playground", "Custom"],
+            title=display_title,
+        )
+    else:
+        gradio_blocks = default_blocks
+
+    return gr.mount_gradio_app(
+        app,
+        gradio_blocks,
+        path="/web",
+        theme=OPENENV_GRADIO_THEME,
+        css=OPENENV_GRADIO_CSS,
+    )

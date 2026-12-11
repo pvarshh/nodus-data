@@ -443,6 +443,21 @@ class EnvRunner:
         self._last_verification = enriched
         return enriched
 
+    def clone(self) -> EnvRunner:
+        """Create a state-isolated copy of this runner without re-running WorldGen/TaskGen."""
+        cloned = EnvRunner(self._plugin)
+        cloned._world = copy.deepcopy(self._world)
+        cloned._task = copy.deepcopy(self._task)
+        cloned._initial_state = copy.deepcopy(self._initial_state)
+        cloned._initial_state_hash = self._initial_state_hash
+        cloned._store = StateStore(self._store.read()) if self._store is not None else None
+        cloned._trace = copy.deepcopy(self._trace)
+        cloned._step_index = self._step_index
+        cloned._terminated = self._terminated
+        cloned._truncated = self._truncated
+        cloned._last_verification = copy.deepcopy(self._last_verification)
+        return cloned
+
     def snapshot(self) -> Snapshot:
         """Capture an immutable point-in-time snapshot of the running episode."""
         if self._store is None or self._task is None or self._world is None:
