@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=66.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "env-factory"
+version = "0.1.0"
+description = "Unified Environment Factory (Base) for synthetic RL environments with deterministic verification and automated quality gating."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.0",
+    "gymnasium>=1.0",
+    "mcp>=1.0",
+    "fastapi>=0.110",
+    "httpx>=0.27",
+    "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
