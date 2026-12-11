@@ -7,6 +7,8 @@ from env_factory.adapters import (
     PrimeVerifiersAdapter,
     SkyRLTextEnvAdapter,
     create_openenv_app,
+    create_openenv_environment,
+    create_openenv_environment_factory,
     export_harbor_bundle,
 )
 from env_factory.core import (
@@ -99,5 +101,7 @@ __all__ = [
     "audit_verifier_object",
     "audit_verifier_source",
     "create_openenv_app",
+    "create_openenv_environment",
+    "create_openenv_environment_factory",
     "export_harbor_bundle",
 ]
