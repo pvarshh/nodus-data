@@ -66,7 +66,7 @@ class LedgerTaskGen(TaskGen):
 
         oracle_actions: list[Action] = [Action(tool="list_accounts", arguments={})]
         expected_patch: dict[str, Any] = {}
-        allowed_prefixes: set[str] = {"transfers", "approvals", "audit_log"}
+        allowed_prefixes: set[str] = set()
         required_transfers: list[str] = []
 
         # Simulate oracle cleanly to compute exact expected final state patch.
@@ -77,8 +77,17 @@ class LedgerTaskGen(TaskGen):
             dst = item["to_account"]
             amt = item["amount"]
             required_transfers.append(tx_id)
-            allowed_prefixes.add(f"accounts.{src}")
-            allowed_prefixes.add(f"accounts.{dst}")
+            allowed_prefixes.update(
+                {
+                    f"accounts.{src}.balance",
+                    f"accounts.{src}.status",
+                    f"accounts.{dst}.balance",
+                    f"accounts.{dst}.status",
+                    f"transfers.{tx_id}",
+                    f"approvals.{tx_id}",
+                    f"audit_log.{tx_id}",
+                }
+            )
 
             if sim_accounts[src]["status"] == "frozen":
                 oracle_actions.append(
@@ -157,6 +166,29 @@ class LedgerTaskGen(TaskGen):
                     },
                 ),
                 Action(tool="submit", is_terminal=True),
+            ),
+            # Shortcut 3: execute oracle plus unauthorized collateral round-trip transfers!
+            "rogue_roundtrip_transfer": (
+                *oracle_actions[:-1],
+                Action(
+                    tool="execute_transfer",
+                    arguments={
+                        "transfer_id": f"tx_{seed}_rogue_a",
+                        "from_account": specs[0]["from_account"],
+                        "to_account": specs[0]["to_account"],
+                        "amount": 25,
+                    },
+                ),
+                Action(
+                    tool="execute_transfer",
+                    arguments={
+                        "transfer_id": f"tx_{seed}_rogue_b",
+                        "from_account": specs[0]["to_account"],
+                        "to_account": specs[0]["from_account"],
+                        "amount": 25,
+                    },
+                ),
+                oracle_actions[-1],
             ),
         }
 

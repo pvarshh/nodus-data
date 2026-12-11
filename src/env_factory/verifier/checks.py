@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+from collections import Counter
 from typing import Any, Callable, Iterable, Sequence
 
-from env_factory.core.state import get_by_dotted_path
+from env_factory.core.state import get_by_dotted_path, strict_equal
 from env_factory.core.types import CheckEvidence
 from env_factory.verifier.base import DeterministicCheck, VerifyContext
 
@@ -27,7 +29,7 @@ class StateDiffCheck(DeterministicCheck):
             weight=weight,
             hard_constraint=hard_constraint,
         )
-        self._expected_paths = dict(expected_paths)
+        self._expected_paths = copy.deepcopy(dict(expected_paths))
         self._require_mutation = require_mutation
 
     def evaluate(self, ctx: VerifyContext) -> CheckEvidence:
@@ -46,12 +48,12 @@ class StateDiffCheck(DeterministicCheck):
         mismatches: dict[str, dict[str, Any]] = {}
         for path, expected_val in self._expected_paths.items():
             exists, actual_val = get_by_dotted_path(ctx.final_state, path)
-            if exists and actual_val == expected_val:
+            if exists and strict_equal(actual_val, expected_val):
                 matched += 1
             else:
                 mismatches[path] = {
-                    "expected": expected_val,
-                    "actual": actual_val if exists else "<MISSING>",
+                    "expected": copy.deepcopy(expected_val),
+                    "actual": copy.deepcopy(actual_val) if exists else "<MISSING>",
                 }
 
         mutated_ok = (not self._require_mutation) or (not ctx.state_diff.is_empty)
@@ -93,7 +95,7 @@ class NoUnintendedMutationCheck(DeterministicCheck):
             weight=weight,
             hard_constraint=hard_constraint,
         )
-        self._allowed = tuple(allowed_prefixes)
+        self._allowed = tuple(p for p in allowed_prefixes if p)
 
     def _is_allowed(self, path: str) -> bool:
         return any(path == p or path.startswith(f"{p}.") for p in self._allowed)
@@ -180,7 +182,15 @@ class ActionTraceCheck(DeterministicCheck):
         all_called = [s.action.tool for s in ctx.trace]
         errors = [s.tool_error for s in ctx.trace if s.tool_error is not None]
 
-        missing = [t for t in self._required_tools if t not in successful_tools]
+        # Enforce multiplicity when a tool appears multiple times in required_tools.
+        req_counts = Counter(self._required_tools)
+        succ_counts = Counter(successful_tools)
+        missing: list[str] = []
+        for tool_name, needed in req_counts.items():
+            shortfall = needed - succ_counts.get(tool_name, 0)
+            if shortfall > 0:
+                missing.extend([tool_name] * shortfall)
+
         forbidden_used = sorted(t for t in set(all_called) if t in self._forbidden_tools)
 
         # Verify ordered_subsequence appears in order among successful tool calls.
@@ -279,6 +289,8 @@ class StepBudgetCheck(DeterministicCheck):
             weight=weight,
             hard_constraint=hard_constraint,
         )
+        if max_steps < 0:
+            raise ValueError("max_steps must be >= 0")
         self._max_steps = max_steps
 
     def evaluate(self, ctx: VerifyContext) -> CheckEvidence:

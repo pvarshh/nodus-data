@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
+import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from mcp import types as mcp_types
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 from env_factory.core.plugin import VerticalPlugin
 from env_factory.core.runner import EnvRunner
@@ -27,16 +31,18 @@ class MCPToolBridge:
 
     def list_tools(self) -> mcp_types.ListToolsResult:
         tools: list[mcp_types.Tool] = []
+        existing_names: set[str] = set()
         for spec in self._runner.world_spec.tools:
+            existing_names.add(spec.name)
             tools.append(
                 mcp_types.Tool(
                     name=spec.name,
                     description=spec.description,
-                    inputSchema=spec.input_schema,
-                    outputSchema=spec.output_schema,
+                    inputSchema=copy.deepcopy(spec.input_schema),
+                    outputSchema=copy.deepcopy(spec.output_schema),
                 )
             )
-        if self._include_submit:
+        if self._include_submit and "submit" not in existing_names:
             tools.append(
                 mcp_types.Tool(
                     name="submit",
@@ -47,9 +53,18 @@ class MCPToolBridge:
         return mcp_types.ListToolsResult(tools=tools)
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> mcp_types.CallToolResult:
-        is_terminal = name == "submit"
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tool name must be a non-empty string.")
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object (dict) or None.")
+
+        is_terminal = (
+            name == "submit"
+            and self._include_submit
+            and "submit" not in self._runner.world_spec.tool_map()
+        )
         step_result = self._runner.step(
-            Action(tool=name, arguments=arguments or {}, is_terminal=is_terminal)
+            Action(tool=name, arguments=copy.deepcopy(arguments or {}), is_terminal=is_terminal)
         )
         payload = {
             "observation": step_result.observation.model_dump(),
@@ -61,7 +76,11 @@ class MCPToolBridge:
             else None,
         }
         return mcp_types.CallToolResult(
-            content=[mcp_types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            content=[
+                mcp_types.TextContent(
+                    type="text", text=json.dumps(payload, sort_keys=True, default=str)
+                )
+            ],
             structured_content=payload,
             is_error=step_result.observation.error is not None,
         )
@@ -73,92 +92,194 @@ class _ResetRequest(BaseModel):
 
 
 class _StepRequest(BaseModel):
-    tool: str
-    arguments: dict[str, Any] = {}
+    tool: str = Field(..., min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
     thought: str | None = None
     is_terminal: bool = False
 
 
 class _MCPCallRequest(BaseModel):
-    name: str
-    arguments: dict[str, Any] = {}
+    name: str = Field(..., min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass
+class _SessionSlot:
+    runner: EnvRunner
+    bridge: MCPToolBridge
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 def create_openenv_app(plugin: VerticalPlugin) -> FastAPI:
-    """Create an OpenEnv-style FastAPI service exposing reset/step/state/verify/snapshot and /mcp."""
-    runner = EnvRunner(plugin)
-    bridge = MCPToolBridge(runner)
+    """Create a thread-safe, multi-session OpenEnv-style FastAPI service.
+
+    Clients may isolate concurrent episodes via `X-Session-Id` header, `?session_id=...`
+    query parameter, or `POST /sessions`. Omitting a session id uses the `"default"`
+    session for backwards-compatible single-session usage.
+    """
     spec = plugin.world_spec()
     app = FastAPI(title=f"EnvFactory OpenEnv Server: {spec.domain}", version=spec.version)
+
+    registry_lock = threading.Lock()
+    sessions: dict[str, _SessionSlot] = {}
+
+    def _resolve_session_id(
+        header_sid: str | None,
+        query_sid: str | None,
+    ) -> str:
+        sid = (header_sid or query_sid or "default").strip()
+        if not sid:
+            raise HTTPException(status_code=400, detail="session_id must be non-empty.")
+        return sid
+
+    def _get_or_create_slot(sid: str) -> _SessionSlot:
+        with registry_lock:
+            slot = sessions.get(sid)
+            if slot is None:
+                runner = EnvRunner(plugin)
+                bridge = MCPToolBridge(runner)
+                slot = _SessionSlot(runner=runner, bridge=bridge)
+                sessions[sid] = slot
+            return slot
 
     @app.get("/spec")
     def get_spec() -> dict[str, Any]:
         return spec.model_dump()
 
+    @app.post("/sessions")
+    def create_session() -> dict[str, str]:
+        sid = uuid.uuid4().hex
+        _get_or_create_slot(sid)
+        return {"session_id": sid}
+
+    @app.delete("/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict[str, Any]:
+        with registry_lock:
+            removed = sessions.pop(session_id, None)
+        if removed is None:
+            raise HTTPException(status_code=404, detail=f"Unknown session '{session_id}'.")
+        return {"deleted": True, "session_id": session_id}
+
     @app.post("/reset")
-    def post_reset(req: _ResetRequest) -> dict[str, Any]:
-        obs = runner.reset(req.seed, difficulty=req.difficulty)
-        return {
-            "observation": obs.model_dump(),
-            "task_id": runner.current_task.task_id,
-            "state_hash": runner.current_world.state_hash,
-        }
+    def post_reset(
+        req: _ResetRequest,
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                obs = slot.runner.reset(req.seed, difficulty=req.difficulty)
+            except (RuntimeError, ValueError, ValidationError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "session_id": sid,
+                "observation": obs.model_dump(),
+                "task_id": slot.runner.current_task.task_id,
+                "state_hash": slot.runner.current_world.state_hash,
+            }
 
     @app.post("/step")
-    def post_step(req: _StepRequest) -> dict[str, Any]:
-        try:
-            res = runner.step(
-                Action(
-                    tool=req.tool,
-                    arguments=req.arguments,
-                    thought=req.thought,
-                    is_terminal=req.is_terminal,
+    def post_step(
+        req: _StepRequest,
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                res = slot.runner.step(
+                    Action(
+                        tool=req.tool,
+                        arguments=req.arguments,
+                        thought=req.thought,
+                        is_terminal=req.is_terminal,
+                    )
                 )
-            )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return res.model_dump()
+            except (RuntimeError, ValueError, ValidationError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return res.model_dump()
 
     @app.get("/state")
-    def get_state() -> dict[str, Any]:
-        try:
-            snap = runner.snapshot()
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return snap.model_dump()
+    def get_state(
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                snap = slot.runner.snapshot()
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return snap.model_dump()
 
     @app.post("/verify")
-    def post_verify() -> dict[str, Any]:
-        try:
-            return runner.verify().model_dump()
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    def post_verify(
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                return slot.runner.verify().model_dump()
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/snapshot")
-    def post_snapshot() -> dict[str, Any]:
-        try:
-            return runner.snapshot().model_dump()
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    def post_snapshot(
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                return slot.runner.snapshot().model_dump()
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/restore")
-    def post_restore(snapshot: Snapshot) -> dict[str, Any]:
-        try:
-            obs = runner.restore(snapshot)
-        except (RuntimeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"observation": obs.model_dump()}
+    def post_restore(
+        snapshot: Snapshot,
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                obs = slot.runner.restore(snapshot)
+            except (RuntimeError, ValueError, ValidationError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"observation": obs.model_dump()}
 
     @app.get("/mcp/tools")
-    def mcp_list_tools() -> dict[str, Any]:
-        return bridge.list_tools().model_dump(mode="json")
+    def mcp_list_tools(
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            return slot.bridge.list_tools().model_dump(mode="json")
 
     @app.post("/mcp/call")
-    def mcp_call_tool(req: _MCPCallRequest) -> dict[str, Any]:
-        try:
-            res = bridge.call_tool(req.name, req.arguments)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return res.model_dump(mode="json")
+    def mcp_call_tool(
+        req: _MCPCallRequest,
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        sid = _resolve_session_id(x_session_id, session_id)
+        slot = _get_or_create_slot(sid)
+        with slot.lock:
+            try:
+                res = slot.bridge.call_tool(req.name, req.arguments)
+            except (RuntimeError, ValueError, ValidationError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return res.model_dump(mode="json")
 
     return app

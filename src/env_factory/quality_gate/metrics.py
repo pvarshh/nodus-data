@@ -10,19 +10,31 @@ from env_factory.core.types import DifficultyTier
 
 
 def estimate_pass_at_k(n: int, c: int, k: int) -> float:
-    """Unbiased pass@k estimator from Chen et al. (Codex, 2021): 1 - C(n - c, k) / C(n, k)."""
+    """Unbiased pass@k estimator from Chen et al. (Codex, 2021): 1 - C(n - c, k) / C(n, k).
+
+    Requires n > 0, 0 <= c <= n, and 1 <= k <= n. Uses a numerically stable product
+    to prevent float overflow on large n.
+    """
+    if isinstance(n, bool) or isinstance(c, bool) or isinstance(k, bool):
+        raise TypeError("n, c, and k must be integers, not bool")
     if n <= 0:
         raise ValueError("n must be > 0")
     if not (0 <= c <= n):
         raise ValueError(f"c={c} must be in [0, n={n}]")
     if k <= 0:
         raise ValueError("k must be > 0")
-    k_eff = min(k, n)
+    if k > n:
+        raise ValueError(f"k={k} must be <= n={n} for unbiased pass@k estimation")
     if c == 0:
         return 0.0
-    if n - c < k_eff:
+    if n - c < k:
         return 1.0
-    return 1.0 - (math.comb(n - c, k_eff) / math.comb(n, k_eff))
+    # Numerically stable equivalent of 1 - C(n - c, k) / C(n, k):
+    # prod_{i=0}^{k-1} (n - c - i) / (n - i)
+    fail_prob = 1.0
+    for i in range(k):
+        fail_prob *= (n - c - i) / (n - i)
+    return 1.0 - fail_prob
 
 
 def classify_difficulty(
@@ -32,6 +44,16 @@ def classify_difficulty(
     sweet_spot_max: float = 0.40,
 ) -> DifficultyTier:
     """Classify task difficulty into RL training buckets (default 10-40% GRPO sweet spot)."""
+    if not math.isfinite(pass_rate) or not (0.0 <= pass_rate <= 1.0):
+        raise ValueError(f"pass_rate={pass_rate} must be finite and in [0.0, 1.0]")
+    if (
+        not math.isfinite(sweet_spot_min)
+        or not math.isfinite(sweet_spot_max)
+        or not (0.0 <= sweet_spot_min <= sweet_spot_max <= 1.0)
+    ):
+        raise ValueError(
+            f"Invalid sweet spot bounds: [{sweet_spot_min}, {sweet_spot_max}]"
+        )
     if pass_rate > sweet_spot_max:
         return DifficultyTier.TRIVIAL
     if pass_rate < sweet_spot_min:
