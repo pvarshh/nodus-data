@@ -166,8 +166,18 @@ def test_e2e_plugin_and_harbor_regression_connectors(tmp_path: Path) -> None:
     for c in hrep["cases"]:
         hstore.record_review(c["id"], decision="approve", reviewer="CI", expected_sha256=c["sha256"])
     hrun = check_suite(harbor_suite)
-    assert hrun.exit_code == EXIT_PASS
-    assert hrun.summary["passed"] == 5
+    # M5: harbor_runtime="local" has no real OS/container mount isolation, so the two
+    # information-barrier probe cases are honestly inconclusive (not a fake green pass) while the
+    # 3 reward-behavior cases (reference solution / empty submission / forged reward file) still run.
+    assert hrun.exit_code == EXIT_INCONCLUSIVE
+    res_by_id = {r.case_id: r.status for r in hrun.results}
+    assert res_by_id["harbor-reference-solution"] == "passed"
+    assert res_by_id["harbor-empty-submission"] == "passed"
+    assert res_by_id["harbor-forged-reward-file"] == "passed"
+    assert res_by_id["harbor-agent-cannot-read-tests"] == "inconclusive"
+    assert res_by_id["harbor-agent-cannot-read-solution"] == "inconclusive"
+    assert hrun.summary["passed"] == 3
+    assert hrun.summary["inconclusive"] == 2
 
     buggy_harbor = tmp_path / "buggy_harbor"
     (buggy_harbor / "environment").mkdir(parents=True)
@@ -341,8 +351,10 @@ def test_e2e_grader_audits_stack_comparisons_and_workspace_server(tmp_path: Path
     assert cmp_reg.status == "held_by_policy"
     assert any(c.check_id == "max_abs_output_error" and not c.passed for c in cmp_reg.policy_checks)
 
-    app = create_regression_app(tmp_path / "workspace")
-    client = TestClient(app)
+    app = create_regression_app(tmp_path / "workspace", api_token="test-token")
+    client = TestClient(
+        app, base_url="http://127.0.0.1", headers={"Authorization": "Bearer test-token"}
+    )
     assert client.get("/health").status_code == 200
     for page in ("/tests", "/status", "/graders", "/comparisons"):
         resp = client.get(page)

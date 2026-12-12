@@ -15,6 +15,7 @@ from env_factory import (
     create_openenv_app,
     export_harbor_bundle,
 )
+from env_factory.adapters.trainers import parse_text_action
 from env_factory.quality_gate.probes import NoOpAgent, OracleAgent
 
 
@@ -123,6 +124,67 @@ def test_skyrl_prime_verifiers_and_grpo_batch_adapters() -> None:
     assert group["has_grpo_signal"] is True
     assert group["samples"][0]["advantage"] > 0.0
     assert group["samples"][1]["advantage"] < 0.0
+
+
+def test_grpo_trace_to_messages_round_trips_through_skyrl_parse_text_action_with_zero_information_loss() -> None:
+    """L3: GRPOBatchExporter.trace_to_messages() must emit a prompt an actual SkyRL-style
+    text-in/text-out training loop can replay through parse_text_action() with no information
+    loss, not just a format that happens to look plausible. Drive a full oracle episode, export
+    it to a training-format message list, re-parse every assistant turn's tool/arguments/
+    is_terminal/thought back out with parse_text_action(), and assert each replayed Action is
+    byte-for-byte identical to the one that actually produced the trace (H6 + L3)."""
+    plugin = LedgerOpsPlugin()
+    runner = EnvRunner(plugin)
+    runner.reset(seed=11, difficulty=3)
+    oracle_actions = list(runner.current_task.oracle_actions)
+    for act in oracle_actions:
+        runner.step(act)
+    assert runner.is_done
+    trace = runner.trace()
+    assert trace.verification is not None and trace.verification.passed
+
+    messages = GRPOBatchExporter.trace_to_messages(trace)
+
+    # The system message must carry the plugin's real tool JSON schemas (H6), not a stub.
+    assert messages[0]["role"] == "system"
+    tool_schema_payload = json.loads(messages[0]["content"].removeprefix("Available tools: "))
+    assert {t["name"] for t in tool_schema_payload} == {t.name for t in trace.tools}
+
+    # The first user turn must carry the exact pre-step-0 visible_state (H6), not just the
+    # bare instruction string.
+    assert messages[1]["role"] == "user"
+    first_turn = json.loads(messages[1]["content"])
+    assert first_turn["instruction"] == trace.instruction
+    assert first_turn["visible_state"] == trace.initial_visible_state
+
+    # Every assistant turn round-trips through parse_text_action() back into the identical
+    # Action that was actually executed against the live runner, including `thought`.
+    assistant_contents = [m["content"] for m in messages if m["role"] == "assistant"]
+    assert len(assistant_contents) == len(oracle_actions)
+    for original_action, assistant_text in zip(oracle_actions, assistant_contents, strict=True):
+        replayed = parse_text_action(assistant_text)
+        assert replayed.tool == original_action.tool
+        assert replayed.arguments == original_action.arguments
+        assert replayed.is_terminal == original_action.is_terminal
+        assert replayed.thought == original_action.thought
+
+    # Every tool-response turn carries the real post-step visible_state and tool_result/error
+    # the live episode actually produced (H6), not just a stripped-down summary.
+    tool_contents = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+    assert len(tool_contents) == len(trace.steps)
+    for step, tool_turn in zip(trace.steps, tool_contents, strict=True):
+        assert tool_turn["visible_state"] == step.observation.visible_state
+        assert tool_turn["tool_result"] == step.observation.tool_result
+        assert tool_turn["error"] == step.tool_error
+
+    # A completely fresh runner replaying only the re-parsed actions reaches the identical
+    # verified, passing terminal state the original trace did -- proving the export/re-parse
+    # cycle lost nothing a trainer needs to reconstruct and reward the rollout.
+    replayed_runner = EnvRunner(plugin)
+    replayed_runner.reset(seed=11, difficulty=3)
+    replayed_actions = [parse_text_action(c) for c in assistant_contents]
+    _, replay_ver = replayed_runner.replay(replayed_actions)
+    assert replay_ver.passed and replay_ver.score == trace.verification.score
 
 
 def test_harbor_bundle_export_and_verify(tmp_path: Path) -> None:

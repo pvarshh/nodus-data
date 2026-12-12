@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import functools
 import json
 import os
 import socket
@@ -71,16 +72,23 @@ def _live_openenv_node(*, max_sessions: int = 32) -> Iterator[tuple[str, subproc
             proc.wait(timeout=5.0)
 
 
+_TEST_REGRESSION_API_TOKEN = "distributed-multinode-test-token"
+
+
 @contextlib.contextmanager
 def _live_regression_server(
     workspace_dir: Path,
     *,
     workers: int = 1,
 ) -> Iterator[str]:
+    """Spawn a live `create_regression_app` server and, for the duration of this context, make
+    every `httpx.post`/`httpx.get` call automatically carry the matching Authorization bearer
+    token (C1 requires authenticated /api/* requests; this avoids touching every call site)."""
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     env = dict(os.environ)
     env["ENV_FACTORY_TEST_WS"] = str(workspace_dir)
+    env["ENV_FACTORY_REGRESSION_TOKEN"] = _TEST_REGRESSION_API_TOKEN
     if workers > 1:
         # Use a tiny factory module via PYTHONPATH so uvicorn --workers N can import it cleanly.
         factory_dir = workspace_dir / "_uvicorn_factory"
@@ -121,10 +129,15 @@ def _live_regression_server(
             ),
         ]
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    orig_post, orig_get = httpx.post, httpx.get
+    auth_headers = {"Authorization": f"Bearer {_TEST_REGRESSION_API_TOKEN}"}
+    httpx.post = functools.partial(orig_post, headers=auth_headers)  # type: ignore[assignment]
+    httpx.get = functools.partial(orig_get, headers=auth_headers)  # type: ignore[assignment]
     try:
         _wait_health(base_url)
         yield base_url
     finally:
+        httpx.post, httpx.get = orig_post, orig_get
         proc.terminate()
         try:
             proc.wait(timeout=5.0)

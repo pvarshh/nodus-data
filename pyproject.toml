@@ -8,14 +8,13 @@ version = "0.1.0"
 description = "Unified Environment Factory (Base) for synthetic RL environments with deterministic verification, reviewed regression suites, and automated quality gating."
 readme = "README.md"
 requires-python = ">=3.11"
+# M2: kept minimal so a bare `pip install env-factory` (no extras) works inside slim/minimal
+# containers that only need EnvRunner + CompositeVerifier + Touchstone regression (no HTTP server,
+# Gymnasium, or MCP stack); env_factory/__init__.py already lazy-imports every adapter that needs
+# the packages below, as proven by test_minimal_container_import_without_optional_deps.
 dependencies = [
     "pydantic>=2.0",
-    "gymnasium>=1.0",
-    "mcp>=1.0",
-    "fastapi>=0.110",
-    "httpx>=0.27",
     "jsonschema>=4.20",
-    "websockets>=14.0",
     "cloudpickle>=3.0",
 ]
 
@@ -23,14 +22,39 @@ dependencies = [
 env-factory = "env_factory.cli:main"
 
 [project.optional-dependencies]
+# Native ecosystem adapters: Gymnasium, MCP, FastAPI/HTTP, WebSockets. Required to use
+# GymnasiumEnvAdapter, MCPToolBridge, create_openenv_app/create_regression_app, and SkyRL/OpenEnv
+# wire-protocol servers; not required for core EnvRunner/CompositeVerifier/Touchstone CLI usage.
+adapters = [
+    "gymnasium>=1.0",
+    "mcp>=1.0",
+    "fastapi>=0.110",
+    "httpx>=0.27",
+    "websockets>=14.0",
+]
 openenv = [
     "openenv-core>=0.2.0",
     "uvicorn>=0.29",
+    "gradio>=4.0",
 ]
 dev = [
     "pytest>=8.0",
     "hypothesis>=6.100",
     "uvicorn>=0.29",
+]
+# Convenience "everything" extra for local development and CI, equivalent to installing
+# adapters + openenv + dev together.
+all = [
+    "gymnasium>=1.0",
+    "mcp>=1.0",
+    "fastapi>=0.110",
+    "httpx>=0.27",
+    "websockets>=14.0",
+    "openenv-core>=0.2.0",
+    "uvicorn>=0.29",
+    "gradio>=4.0",
+    "pytest>=8.0",
+    "hypothesis>=6.100",
 ]
 
 [tool.setuptools.packages.find]

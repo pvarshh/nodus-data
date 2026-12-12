@@ -637,8 +637,11 @@ def test_harbor_bundle_toml_validity_and_executable_verify_py(tmp_path: Path) ->
     final_path.write_text(json.dumps(runner.state), encoding="utf-8")
 
     # Execute exported tests/verify.py as a real subprocess -> exit 0!
+    # C2: ActionTraceCheck now fails closed without real trace evidence, so pass the oracle's own
+    # recorded trace (exactly what solve.sh/test.sh do automatically via the default trace path).
+    oracle_trace_path = bundle / "solution" / "oracle_trace.json"
     ok_proc = subprocess.run(
-        [sys.executable, str(bundle / "tests" / "verify.py"), str(final_path)],
+        [sys.executable, str(bundle / "tests" / "verify.py"), str(final_path), "--trace", str(oracle_trace_path)],
         capture_output=True,
         text=True,
         check=False,

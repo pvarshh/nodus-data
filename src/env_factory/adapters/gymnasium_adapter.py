@@ -27,6 +27,16 @@ from env_factory.core.types import Action, ToolSpec
 from env_factory.quality_gate.probes import _dummy_args_for_schema
 
 
+# M4: obs_mode="text" action_space previously used charset=string.printable (ASCII-only), so any
+# UTF-8 action containing non-ASCII text (internationalized names, tickets, etc.) failed
+# action_space.contains(action) even though _format_obs's ensure_ascii=True observation encoding
+# never produces raw non-ASCII itself. Widen to the printable Basic Multilingual Plane so realistic
+# internationalized tool-call JSON validates correctly.
+_UTF8_BMP_PRINTABLE_CHARSET: frozenset[str] = frozenset(
+    chr(_cp) for _cp in range(0x20, 0x10000) if chr(_cp).isprintable()
+)
+
+
 def _reject_nonfinite_json(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant '{token}' is disallowed.")
 
@@ -91,9 +101,13 @@ def _write_json_object_to_shared_memory(
         )
     slot_size = 4 + space.max_bytes
     offset = index * slot_size
-    buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
-    buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
-    buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+    # M4: hold the shared-memory lock for the whole length-prefix + payload write so a concurrent
+    # AsyncVectorEnv reader can never observe a torn read (length header from one write paired
+    # with payload bytes from another).
+    with shared_memory.get_lock():
+        buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
+        buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
+        buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
 
 
 class _SharedJsonObservations(Sequence[dict[str, Any]]):
@@ -111,12 +125,15 @@ class _SharedJsonObservations(Sequence[dict[str, Any]]):
 
     def _read_one(self, index: int) -> dict[str, Any]:
         slot_size = 4 + self._space.max_bytes
-        buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
         offset = index * slot_size
-        length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
-        if length == 0:
-            return {}
-        raw = buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
+        # M4: hold the shared-memory lock for the whole length-prefix + payload read so a
+        # concurrently writing worker can never produce a torn read (json.JSONDecodeError).
+        with self._shared_memory.get_lock():
+            buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
+            length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
+            if length == 0:
+                return {}
+            raw = buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
         return json.loads(raw, parse_constant=_reject_nonfinite_json)
 
     def __len__(self) -> int:
@@ -180,9 +197,10 @@ def _write_json_text_to_shared_memory(
         )
     slot_size = 4 + space.max_length
     offset = index * slot_size
-    buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
-    buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
-    buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+    with shared_memory.get_lock():
+        buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
+        buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
+        buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
 
 
 class _SharedTextObservations(Sequence[str]):
@@ -195,12 +213,13 @@ class _SharedTextObservations(Sequence[str]):
 
     def _read_one(self, index: int) -> str:
         slot_size = 4 + self._space.max_length
-        buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
         offset = index * slot_size
-        length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
-        if length == 0:
-            return ""
-        return buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
+        with self._shared_memory.get_lock():
+            buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
+            length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
+            if length == 0:
+                return ""
+            return buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
 
     def __len__(self) -> int:
         return self._n
@@ -330,7 +349,9 @@ class GymnasiumEnvAdapter(gym.Env):
         if isinstance(max_obs_bytes, bool) or not isinstance(max_obs_bytes, int) or max_obs_bytes < 64:
             raise ValueError("max_obs_bytes must be an int >= 64")
         if obs_mode == "text":
-            self.action_space: spaces.Space[Any] = spaces.Text(max_length=16384, charset=string.printable)
+            self.action_space: spaces.Space[Any] = spaces.Text(
+                max_length=16384, charset=_UTF8_BMP_PRINTABLE_CHARSET
+            )
             self.observation_space: spaces.Space[Any] = JsonTextSpace(max_length=max_obs_bytes, charset=string.printable)
         else:
             self.action_space = ToolActionSpace(self._runner.world_spec.tools)

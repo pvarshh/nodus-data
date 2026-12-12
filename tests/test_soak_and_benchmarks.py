@@ -94,14 +94,16 @@ def test_openenv_session_eviction_and_ghost_probe_soak_bounded_memory_and_fds() 
     tracemalloc.start()
     snap_start = tracemalloc.take_snapshot()
 
-    # 1. 400 ephemeral sessions exercising LRU eviction (intentionally NOT deleting every session)
+    # 1. 400 ephemeral sessions churning through create/reset/step/delete. H5 made the server
+    # fail closed (503) instead of silently evicting an active non-expired session at capacity,
+    # so this soak explicitly deletes each session when done (the realistic lifecycle) rather
+    # than relying on the old implicit-eviction behavior to make room.
     for i in range(400):
         sid = client.post("/sessions").json()["session_id"]
         hdr = {"X-Session-Id": sid}
         assert client.post("/reset", json={"seed": i, "difficulty": (i % 3) + 1}, headers=hdr).status_code == 200
         assert client.post("/step", json={"tool": "list_accounts", "arguments": {}}, headers=hdr).status_code == 200
-        if i % 3 == 0:
-            assert client.delete(f"/sessions/{sid}").status_code == 200
+        assert client.delete(f"/sessions/{sid}").status_code == 200
         if i % 50 == 0:
             assert client.get("/sessions").json()["active_sessions"] <= 32
 

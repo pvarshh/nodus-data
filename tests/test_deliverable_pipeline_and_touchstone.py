@@ -118,9 +118,12 @@ def test_end_to_end_deliverable_pipeline_enterprise_tool_use(tmp_path: Path) -> 
     assert scorecard.touchstone.plugin_suite_exit_code == 0
     assert scorecard.touchstone.plugin_suite_outcome == "passed"
     assert scorecard.touchstone.plugin_suite_passed_cases == 36
-    assert scorecard.touchstone.harbor_suite_exit_code == 0
-    assert scorecard.touchstone.harbor_suite_outcome == "passed"
-    assert scorecard.touchstone.harbor_suite_passed_cases == 5
+    # M5: harbor_runtime="local" has no real OS/container mount isolation, so the 2
+    # information-barrier probe cases are honestly inconclusive (exit 3) rather than a fake
+    # green pass; the 3 reward-behavior cases still pass.
+    assert scorecard.touchstone.harbor_suite_exit_code == 3
+    assert scorecard.touchstone.harbor_suite_outcome == "inconclusive"
+    assert scorecard.touchstone.harbor_suite_passed_cases == 3
 
     # Verify all runtime exports
     assert scorecard.runtime_exports.openenv_http_verified is True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import copy
 import ctypes
 import functools
@@ -462,12 +463,22 @@ class _SubprocessStepWorker:
     """Single OS-isolated worker subprocess that can be SIGKILLed cleanly on timeout_s."""
 
     def __init__(self) -> None:
-        env = dict(os.environ)
+        # H4: do not copy the full host os.environ (API keys/tokens) into the plugin-executing
+        # worker subprocess; pass through only what Python itself needs to start and import.
         py_paths = [p for p in sys.path if p]
-        existing = env.get("PYTHONPATH", "")
-        if existing:
-            py_paths.append(existing)
-        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(py_paths))
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        if existing_pp:
+            py_paths.append(existing_pp)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_paths)),
+            "PYTHONHASHSEED": os.environ.get("PYTHONHASHSEED", "0"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        }
+        home = os.environ.get("HOME")
+        if home:
+            env["HOME"] = home
         self.proc = subprocess.Popen(
             [sys.executable, "-c", _STEP_WORKER_SCRIPT],
             stdin=subprocess.PIPE,
@@ -648,7 +659,9 @@ def _run_step_on_worker_with_deadline(
         raise _StepTimeoutError(timeout_s)
 
     try:
-        payload = _step_serializer.dumps((worker_runner, env_action))
+        from env_factory.core.sandbox import _dumps_by_value
+
+        payload = _dumps_by_value((worker_runner, env_action))
     except Exception:
         return _run_step_on_thread_with_deadline(
             worker_runner,
@@ -828,6 +841,7 @@ def create_openenv_app(
     enable_web_interface: bool | None = None,
     gradio_builder: Callable[..., Any] | None = None,
     title_override: str | None = None,
+    ws_idle_timeout_s: float | None = None,
 ) -> FastAPI:
     """Create a thread-safe, bounded-memory, OpenEnv wire-compatible FastAPI service.
 
@@ -856,6 +870,20 @@ def create_openenv_app(
             raise ValueError("session_ttl_seconds must be a finite positive float or None")
     if isinstance(max_payload_bytes, bool) or not isinstance(max_payload_bytes, int) or max_payload_bytes < 1024:
         raise ValueError("max_payload_bytes must be an int >= 1024")
+    if ws_idle_timeout_s is not None:
+        if (
+            isinstance(ws_idle_timeout_s, bool)
+            or not isinstance(ws_idle_timeout_s, (int, float))
+            or not math.isfinite(ws_idle_timeout_s)
+            or ws_idle_timeout_s <= 0
+        ):
+            raise ValueError("ws_idle_timeout_s must be a finite positive float or None")
+    # H5: idle WebSocket connections pin a session slot forever (_prune_expired_locked skips
+    # pinned slots), permanently locking out capacity once max_sessions idle sockets connect.
+    # Default the idle timeout to session_ttl_seconds when set, else a bounded fallback.
+    resolved_ws_idle_timeout_s = (
+        ws_idle_timeout_s if ws_idle_timeout_s is not None else (session_ttl_seconds or 3600.0)
+    )
     if mode not in ("simulation", "production"):
         raise ValueError(f"Invalid mode: '{mode}'. Must be 'simulation' or 'production'.")
     if enable_web_interface is not None and not isinstance(enable_web_interface, bool):
@@ -981,9 +1009,14 @@ def create_openenv_app(
         for k in expired:
             sessions.pop(k, None)
 
-    def _evict_one_unpinned_locked() -> bool:
+    def _evict_one_unpinned_locked(now: float) -> bool:
+        # H5: only evict a session that is both unpinned AND already past its own TTL (i.e.
+        # genuinely idle/abandoned); never silently drop a recently active in-progress rollout
+        # just because the server happens to be at max_sessions capacity.
+        if session_ttl_seconds is None:
+            return False
         for k, slot in sessions.items():
-            if not slot.pinned:
+            if not slot.pinned and (now - slot.last_accessed) > session_ttl_seconds:
                 sessions.pop(k, None)
                 return True
         return False
@@ -1003,7 +1036,7 @@ def create_openenv_app(
                 sessions.move_to_end(sid)
                 return slot, False
             while len(sessions) >= max_sessions:
-                if not _evict_one_unpinned_locked():
+                if not _evict_one_unpinned_locked(now):
                     raise _SessionCapacityError(len(sessions), max_sessions)
             runner = EnvRunner(plugin)
             bridge = MCPToolBridge(runner)
@@ -1057,6 +1090,13 @@ def create_openenv_app(
         *,
         created: bool = False,
     ) -> dict[str, Any]:
+        if mode == "production" and (req.seed is not None or req.difficulty is not None):
+            # H5: production mode never allows a caller-chosen seed/difficulty, including via
+            # WebSocket /ws or MCP openenv/session/create (the HTTP /reset route is already
+            # unregistered entirely in production mode; this closes the matching /ws + MCP gap).
+            raise ValueError(
+                "mode='production' does not allow caller-supplied seed/difficulty on reset."
+            )
         seed = 0 if req.seed is None else req.seed
         difficulty = min_difficulty if req.difficulty is None else req.difficulty
         if not (min_difficulty <= difficulty <= max_difficulty):
@@ -1495,6 +1535,13 @@ def create_openenv_app(
                     call_res = bridge.call_tool(tool_name, arguments)
                 except (RuntimeError, ValueError, ValidationError) as exc:
                     return _jsonrpc_error(-32603, str(exc), request_id=req_id), None, 200
+                except Exception as exc:
+                    # H4: never let a plugin-execution failure escape as an unhandled exception.
+                    return (
+                        _jsonrpc_error(-32603, f"Unexpected error: {type(exc).__name__}: {exc}", request_id=req_id),
+                        None,
+                        200,
+                    )
                 return _jsonrpc_success(_serialize_mcp_call_result(call_res), req_id), None, 200
 
             assert active_slot is not None and active_sid is not None
@@ -1508,6 +1555,13 @@ def create_openenv_app(
                     call_res = active_slot.bridge.call_tool(tool_name, arguments)
                 except (RuntimeError, ValueError, ValidationError) as exc:
                     return _jsonrpc_error(-32603, str(exc), request_id=req_id), None, 200
+                except Exception as exc:
+                    # H4: never let a plugin-execution failure escape as an unhandled exception.
+                    return (
+                        _jsonrpc_error(-32603, f"Unexpected error: {type(exc).__name__}: {exc}", request_id=req_id),
+                        None,
+                        200,
+                    )
                 active_slot.generation += 1
                 return _jsonrpc_success(_serialize_mcp_call_result(call_res), req_id), None, 200
 
@@ -1533,8 +1587,46 @@ def create_openenv_app(
 
     @app.get("/schema", response_model=OpenEnvSchemaResponse, tags=["Schema"])
     def get_schema() -> OpenEnvSchemaResponse:
+        # M6: expose the domain's actual per-tool input schemas (plus the RFC 003 ListToolsAction
+        # / CallToolAction variants) alongside the generic wrapper schema, so a client building a
+        # constrained-decoding grammar from /schema can see valid tool names and their argument
+        # shapes instead of only {"tool": string, "arguments": object}.
+        tool_schemas = [
+            {
+                "title": f"{t.name}Action",
+                "type": "object",
+                "properties": {
+                    "tool": {"const": t.name},
+                    "arguments": copy.deepcopy(t.input_schema),
+                    "thought": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "is_terminal": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                },
+                "required": ["tool"],
+            }
+            for t in spec.tools
+        ]
+        submit_schema = {
+            "title": "SubmitAction",
+            "type": "object",
+            "properties": {"tool": {"const": "submit"}, "is_terminal": {"const": True}},
+            "required": ["tool"],
+        }
+        action_schema = {
+            "oneOf": [
+                *tool_schemas,
+                submit_schema,
+                OpenEnvListToolsAction.model_json_schema(),
+                OpenEnvCallToolAction.model_json_schema(),
+                OpenEnvToolAction.model_json_schema(),
+            ],
+            "description": (
+                "A domain tool call (exact 'tool' name + JSON-schema-validated 'arguments' for one "
+                f"of {sorted(t.name for t in spec.tools)}), the synthetic 'submit' action, an MCP "
+                "ListToolsAction/CallToolAction (RFC 003), or the generic OpenEnvToolAction wrapper."
+            ),
+        }
         return OpenEnvSchemaResponse(
-            action=OpenEnvToolAction.model_json_schema(),
+            action=action_schema,
             observation=OpenEnvObservationSchema.model_json_schema(),
             state=OpenEnvStateSchema.model_json_schema(),
         )
@@ -1606,6 +1698,14 @@ def create_openenv_app(
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except (RuntimeError, ValueError, ValidationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                # H4: never let a plugin-execution/deserialization failure (e.g. a dynamically
+                # loaded plugin module, or an exception type outside the specific cases above)
+                # escape as an unhandled exception; always return a clean structured JSON error.
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Unexpected error executing step: {type(exc).__name__}: {exc}",
+                ) from exc
 
         @app.get("/state", tags=["State Management"])
         def get_state(
@@ -1710,7 +1810,16 @@ def create_openenv_app(
         try:
             ws_sid, ws_slot = _create_ws_slot()
             while True:
-                ws_event = await websocket.receive()
+                # H5: close idle connections instead of holding a pinned session slot forever.
+                try:
+                    ws_event = await asyncio.wait_for(
+                        websocket.receive(), timeout=resolved_ws_idle_timeout_s
+                    )
+                except asyncio.TimeoutError:
+                    err = _jsonrpc_error(-32000, f"Idle timeout after {resolved_ws_idle_timeout_s}s.")
+                    with contextlib.suppress(Exception):
+                        await websocket.send_text(json.dumps(err, allow_nan=False))
+                    break
                 if ws_event.get("type") == "websocket.disconnect":
                     break
                 raw_message = ws_event.get("text")
@@ -1788,7 +1897,18 @@ def create_openenv_app(
         try:
             ws_sid, ws_slot = _create_ws_slot()
             while True:
-                ws_event = await websocket.receive()
+                # H5: close idle connections instead of holding a pinned session slot forever.
+                try:
+                    ws_event = await asyncio.wait_for(
+                        websocket.receive(), timeout=resolved_ws_idle_timeout_s
+                    )
+                except asyncio.TimeoutError:
+                    err = _ws_error_frame(
+                        f"Idle timeout after {resolved_ws_idle_timeout_s}s.", "IDLE_TIMEOUT"
+                    )
+                    with contextlib.suppress(Exception):
+                        await websocket.send_text(json.dumps(err, allow_nan=False))
+                    break
                 if ws_event.get("type") == "websocket.disconnect":
                     break
                 raw_message = ws_event.get("text")
@@ -2032,6 +2152,12 @@ def create_openenv_app(
                 res = slot.bridge.call_tool(req.name, req.arguments)
             except (RuntimeError, ValueError, ValidationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                # H4: never let a plugin-execution failure escape as an unhandled exception.
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Unexpected error executing tool call: {type(exc).__name__}: {exc}",
+                ) from exc
             slot.generation += 1
             dumped = res.model_dump(mode="json")
             if "is_error" not in dumped and "isError" in dumped:

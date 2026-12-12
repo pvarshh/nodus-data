@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from env_factory.regression.adapters import init_suite
 from env_factory.regression.engine import check_suite, generate_starter_cases
@@ -198,8 +201,25 @@ def create_regression_app(
     workspace_dir: str | Path = ".local/regression",
     *,
     default_suite_dir: str | Path | None = None,
+    api_token: str | None = None,
+    allowed_hosts: list[str] | None = None,
+    allow_custom_execution: bool = False,
 ) -> FastAPI:
-    """Create the local FastAPI regression workspace & REST API (loopback-only by default)."""
+    """Create the local FastAPI regression workspace & REST API (loopback-only by default).
+
+    Security hardening (closes C1 - unauthenticated RCE / cross-origin / DNS-rebinding):
+      - Every `/api/*` request must carry `Authorization: Bearer <token>`. The token is
+        `api_token`, else the `ENV_FACTORY_REGRESSION_TOKEN` environment variable, else a fresh
+        random token generated at startup and exposed as `app.state.api_token` (and printed by
+        `env-factory regression serve`) so a legitimate local caller can read and use it.
+      - `TrustedHostMiddleware` rejects requests whose Host header is not in `allowed_hosts`
+        (default `127.0.0.1` / `localhost` / `[::1]`), blocking DNS-rebinding.
+      - `/api/*` requests carrying a cross-origin `Origin` header or `Sec-Fetch-Site: cross-site`
+        are rejected, blocking a malicious page's browser-issued cross-origin POST.
+      - `coding_custom` (`POST /api/graders/audits`) and `custom` (`POST /api/comparisons`), which
+        execute caller-supplied Python/shell code, are disabled (403) unless the operator explicitly
+        opts in with `allow_custom_execution=True`.
+    """
     ws_root = Path(workspace_dir).resolve()
     suites_root = ws_root / "suites"
     audits_root = ws_root / "grader_audits"
@@ -211,11 +231,50 @@ def create_regression_app(
     env_suite = os.environ.get("ENV_FACTORY_REGRESSION_SUITE") or os.environ.get("TOUCHSTONE_SAFETY_SUITE")
     external_suite_path = Path(default_suite_dir or env_suite).resolve() if (default_suite_dir or env_suite) else None
 
+    resolved_token = (
+        api_token
+        or os.environ.get("ENV_FACTORY_REGRESSION_TOKEN")
+        or secrets.token_urlsafe(32)
+    )
+    resolved_allowed_hosts = allowed_hosts or ["127.0.0.1", "localhost", "[::1]", "::1"]
+    _allowed_origin_hosts = {h.strip("[]").lower() for h in resolved_allowed_hosts}
+
     app = FastAPI(
         title="Env Factory Regression Workspace",
         description="Local-first reviewed regression suites, grader audits, and paired stack comparisons.",
         version="0.1.0",
     )
+    app.state.api_token = resolved_token
+    app.state.allow_custom_execution = allow_custom_execution
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=resolved_allowed_hosts)
+
+    def _origin_is_allowed(origin: str) -> bool:
+        try:
+            from urllib.parse import urlparse
+
+            host = (urlparse(origin).hostname or "").lower()
+        except Exception:
+            return False
+        return host in _allowed_origin_hosts
+
+    @app.middleware("http")
+    async def _enforce_api_auth_and_origin(request: Request, call_next: Any) -> Any:
+        if request.url.path.startswith("/api/"):
+            sec_fetch_site = request.headers.get("sec-fetch-site", "")
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(status_code=403, content={"detail": "Cross-site requests are forbidden."})
+            origin = request.headers.get("origin")
+            if origin and not _origin_is_allowed(origin):
+                return JSONResponse(status_code=403, content={"detail": f"Origin {origin!r} is not allowed."})
+            auth_header = request.headers.get("authorization", "")
+            provided = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
+            if not provided or not hmac.compare_digest(provided, resolved_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid bearer token for /api/* request."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
 
     def _discover_suites() -> dict[str, Path]:
         found: dict[str, Path] = {}
@@ -484,6 +543,15 @@ def create_regression_app(
         elif req.mode == "coding_fixed":
             report = audit_coding_task_grader(build_demo_coding_task_spec(vulnerable=False))
         else:
+            if not allow_custom_execution:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "coding_custom mode executes caller-supplied Python and is disabled by "
+                        "default; pass allow_custom_execution=True to create_regression_app() to "
+                        "enable it on a trusted local workspace."
+                    ),
+                )
             if not req.coding_spec:
                 raise HTTPException(status_code=400, detail="coding_custom mode requires coding_spec.")
             try:
@@ -516,6 +584,15 @@ def create_regression_app(
         elif req.mode == "cpu_regressed":
             manifest = build_demo_cpu_comparison_manifest(inject_regression=True)
         else:
+            if not allow_custom_execution:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "custom mode executes caller-supplied approved_command/candidate_command "
+                        "shell commands and is disabled by default; pass allow_custom_execution=True "
+                        "to create_regression_app() to enable it on a trusted local workspace."
+                    ),
+                )
             if not req.manifest:
                 raise HTTPException(status_code=400, detail="custom mode requires manifest.")
             try:

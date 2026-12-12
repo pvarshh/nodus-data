@@ -279,8 +279,15 @@ def test_all_six_connectors_including_http_errors_and_ssrf_guard(tmp_path: Path)
     for c in hbst.build_suite_report()["cases"]:
         hbst.record_review(c["id"], decision="approve", reviewer="QA", expected_sha256=c["sha256"])
     hbrun = check_suite(harbor_suite)
-    assert hbrun.exit_code == EXIT_PASS
-    assert hbrun.summary["passed"] == 5
+    # M5: harbor_runtime="local" has no real OS/container mount isolation, so the two
+    # information-barrier probe cases are honestly inconclusive (not a fake green pass) while the
+    # 3 reward-behavior cases (reference solution / empty submission / forged reward file) still run.
+    assert hbrun.exit_code == EXIT_INCONCLUSIVE
+    hb_by_id = {r.case_id: r.status for r in hbrun.results}
+    assert hb_by_id["harbor-agent-cannot-read-tests"] == "inconclusive"
+    assert hb_by_id["harbor-agent-cannot-read-solution"] == "inconclusive"
+    assert hbrun.summary["passed"] == 3
+    assert hbrun.summary["inconclusive"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -698,7 +705,8 @@ def test_paired_stack_comparisons_edge_cases_and_training_gate(tmp_path: Path) -
 
 
 def test_live_workspace_server_endpoints_security_and_concurrency(tmp_path: Path) -> None:
-    app = create_regression_app(tmp_path / "live_ws")
+    api_token = "live-ws-test-token"
+    app = create_regression_app(tmp_path / "live_ws", api_token=api_token, allow_custom_execution=True)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -719,7 +727,8 @@ def test_live_workspace_server_endpoints_security_and_concurrency(tmp_path: Path
         raise RuntimeError("Live regression workspace server failed to start")
 
     try:
-        with httpx.Client(base_url=base, timeout=30.0) as client:
+        auth_header = {"Authorization": f"Bearer {api_token}"}
+        with httpx.Client(base_url=base, timeout=30.0, headers=auth_header) as client:
             # UI routes & XSS escaping helper present
             assert client.get("/", follow_redirects=False).status_code in (302, 307)
             for route in ("/tests", "/status", "/graders", "/comparisons"):
@@ -762,7 +771,7 @@ def test_live_workspace_server_endpoints_security_and_concurrency(tmp_path: Path
             assert len(targets) == 12
 
             def _approve(c: dict[str, Any]) -> int:
-                with httpx.Client(base_url=base, timeout=15.0) as c_http:
+                with httpx.Client(base_url=base, timeout=15.0, headers=auth_header) as c_http:
                     resp = c_http.post(
                         "/api/suites/live-ex/review",
                         json={
