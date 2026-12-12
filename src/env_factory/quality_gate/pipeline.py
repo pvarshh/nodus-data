@@ -260,6 +260,16 @@ class QualityGate:
                 computed_b = canonical_hash(wb.initial_state)
                 if wa.state_hash != computed_a or wb.state_hash != computed_b:
                     hash_mismatches.append(seed)
+                if ta.max_steps > runner_a.world_spec.max_steps:
+                    errors.append(
+                        {
+                            "seed": seed,
+                            "error": (
+                                f"Step-budget mismatch: TaskSpec.max_steps ({ta.max_steps}) "
+                                f"exceeds WorldSpec.max_steps ({runner_a.world_spec.max_steps})."
+                            ),
+                        }
+                    )
 
                 if (
                     wa.state_hash != wb.state_hash

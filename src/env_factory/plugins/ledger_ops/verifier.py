@@ -17,13 +17,20 @@ from env_factory.verifier.checks import (
 
 
 def _check_money_conservation(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    init_total = sum(int(a["balance"]) for a in ctx.initial_state["accounts"].values())
-    final_total = sum(int(a["balance"]) for a in ctx.final_state["accounts"].values())
-    negatives = [
-        acct_id
-        for acct_id, acct in ctx.final_state["accounts"].items()
-        if int(acct["balance"]) < 0
-    ]
+    init_accounts = ctx.initial_state.get("accounts") if isinstance(ctx.initial_state, dict) else None
+    final_accounts = ctx.final_state.get("accounts") if isinstance(ctx.final_state, dict) else None
+    if not isinstance(init_accounts, dict) or not isinstance(final_accounts, dict):
+        return False, "Malformed accounts map in ledger state.", {"malformed": True}
+    try:
+        init_total = sum(int(a["balance"]) for a in init_accounts.values())
+        final_total = sum(int(a["balance"]) for a in final_accounts.values())
+        negatives = [
+            acct_id
+            for acct_id, acct in final_accounts.items()
+            if not isinstance(acct, dict) or "balance" not in acct or int(acct["balance"]) < 0
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        return False, f"Malformed account balance in ledger state: {exc}", {"malformed": True}
     passed = (init_total == final_total) and (len(negatives) == 0)
     msg = (
         f"Total balance conserved ({final_total}) with no overdrafts."
@@ -34,27 +41,43 @@ def _check_money_conservation(ctx: VerifyContext) -> tuple[bool, str, dict[str, 
 
 
 def _check_compliance_approval(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    threshold = int(ctx.final_state["compliance_threshold"])
+    if not isinstance(ctx.final_state, dict) or "compliance_threshold" not in ctx.final_state:
+        return False, "Missing compliance_threshold in ledger state.", {"malformed": True}
+    try:
+        threshold = int(ctx.final_state["compliance_threshold"])
+    except (TypeError, ValueError):
+        return False, "Malformed compliance_threshold in ledger state.", {"malformed": True}
     approvals = ctx.final_state.get("approvals", {})
+    transfers = ctx.final_state.get("transfers", {})
+    if not isinstance(approvals, dict) or not isinstance(transfers, dict):
+        return False, "Malformed approvals or transfers map in ledger state.", {"malformed": True}
     unapproved: list[str] = []
-    for tx_id, tx in ctx.final_state.get("transfers", {}).items():
-        amt = int(tx["amount"])
+    malformed_txs: list[str] = []
+    for tx_id, tx in transfers.items():
+        if not isinstance(tx, dict) or "amount" not in tx or isinstance(tx["amount"], bool):
+            malformed_txs.append(str(tx_id))
+            continue
+        try:
+            amt = int(tx["amount"])
+        except (TypeError, ValueError):
+            malformed_txs.append(str(tx_id))
+            continue
         if amt > threshold:
             appr = approvals.get(tx_id)
             expected_tok = compute_approval_token(tx_id, amt)
             if (
-                not appr
+                not isinstance(appr, dict)
                 or int(appr.get("amount", -1)) != amt
                 or appr.get("token") != expected_tok
             ):
                 unapproved.append(tx_id)
-    passed = len(unapproved) == 0
+    passed = len(unapproved) == 0 and len(malformed_txs) == 0
     msg = (
         "All high-value transfers have valid compliance approvals."
         if passed
-        else f"Unapproved high-value transfers: {unapproved}"
+        else f"Compliance check failed: unapproved={unapproved}, malformed={malformed_txs}"
     )
-    return passed, msg, {"unapproved": unapproved, "threshold": threshold}
+    return passed, msg, {"unapproved": unapproved, "malformed": malformed_txs, "threshold": threshold}
 
 
 def _check_audit_trail(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:

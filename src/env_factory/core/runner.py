@@ -70,13 +70,30 @@ def _sanitize_non_finite_floats(value: Any) -> Any:
 class EnvRunner:
     """Domain-agnostic runtime executing any VerticalPlugin deterministically."""
 
-    def __init__(self, plugin: VerticalPlugin, *, shaped_terminal_reward: bool = False) -> None:
+    def __init__(
+        self,
+        plugin: VerticalPlugin,
+        *,
+        shaped_terminal_reward: bool = False,
+        fail_closed_verifier: bool = False,
+    ) -> None:
         self._plugin = plugin
         self._world_spec: WorldSpec = plugin.world_spec()
         self._world_gen = plugin.world_gen()
         self._task_gen = plugin.task_gen()
         self._backend = plugin.backend()
-        self._verifier = plugin.verifier()
+        raw_verifier = plugin.verifier()
+        if fail_closed_verifier:
+            from env_factory.verifier.base import FailClosedVerifier
+
+            self._verifier = (
+                raw_verifier
+                if isinstance(raw_verifier, FailClosedVerifier)
+                else FailClosedVerifier(raw_verifier)
+            )
+        else:
+            self._verifier = raw_verifier
+        self._fail_closed_verifier = bool(fail_closed_verifier)
         self._tool_map = self._world_spec.tool_map()
         self._tool_validators: dict[str, Any] = {}
         for name, tool_spec in self._tool_map.items():
@@ -329,6 +346,18 @@ class EnvRunner:
                 reward = verification.score if not hard_failed_terminal else 0.0
             else:
                 reward = verification.score if verification.passed else 0.0
+            if (
+                isinstance(reward, bool)
+                or not isinstance(reward, (int, float))
+                or not math.isfinite(reward)
+                or not (0.0 <= float(reward) <= 1.0)
+            ):
+                if self._fail_closed_verifier:
+                    reward = 0.0
+                else:
+                    raise RuntimeError(
+                        f"Verifier produced invalid terminal reward {reward!r}; expected finite float in [0.0, 1.0]."
+                    )
             # Update final record with verified terminal reward.
             self._trace[-1] = tentative_record.model_copy(update={"reward": reward})
 
@@ -476,7 +505,11 @@ class EnvRunner:
 
     def clone(self) -> EnvRunner:
         """Create a state-isolated copy of this runner without re-running WorldGen/TaskGen."""
-        cloned = EnvRunner(self._plugin, shaped_terminal_reward=self._shaped_terminal_reward)
+        cloned = EnvRunner(
+            self._plugin,
+            shaped_terminal_reward=self._shaped_terminal_reward,
+            fail_closed_verifier=self._fail_closed_verifier,
+        )
         cloned._world = copy.deepcopy(self._world)
         cloned._task = copy.deepcopy(self._task)
         cloned._initial_state = copy.deepcopy(self._initial_state)

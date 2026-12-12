@@ -1,4 +1,4 @@
-from env_factory.verifier.base import CompositeVerifier, DeterministicCheck, VerifyContext
+from env_factory.verifier.base import CompositeVerifier, DeterministicCheck, FailClosedVerifier, VerifyContext
 from env_factory.verifier.checks import (
     ActionTraceCheck,
     NoUnintendedMutationCheck,
@@ -13,6 +13,7 @@ __all__ = [
     "ActionTraceCheck",
     "CompositeVerifier",
     "DeterministicCheck",
+    "FailClosedVerifier",
     "NoUnintendedMutationCheck",
     "PolicyAssertion",
     "StateDiffCheck",
