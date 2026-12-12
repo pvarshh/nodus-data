@@ -177,8 +177,15 @@ class StateDiff:
         ]
 
 
-def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
-    """Compute a deterministic leaf-level diff between two state structures with copy isolation."""
+def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists: bool = False) -> StateDiff:
+    """Compute a deterministic leaf-level diff between two state structures with copy isolation.
+
+    When deep_lists=False (default, backward-compatible), a changed list is reported as one
+    whole-list FieldChange at its own path. When deep_lists=True, lists are walked element-by-index
+    (path segments like "tickets.0.status"), so a single changed row/entry in a large list does not
+    collapse into one opaque whole-list change, and index-addressed collateral-mutation checks
+    (NoUnintendedMutationCheck) can distinguish row 0 from row 1 in relational/append-only state.
+    """
     changes: list[FieldChange] = []
 
     def _walk(a: Any, b: Any, path: str) -> None:
@@ -265,6 +272,24 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
                 else:
                     _walk(a_typed[tk][1], b_typed[tk][1], child)
             return
+        if deep_lists and isinstance(a, list):
+            if strict_equal(a, b):
+                return
+            min_len = min(len(a), len(b))
+            for i in range(min_len):
+                child = f"{path}.{i}" if path else str(i)
+                _walk(a[i], b[i], child)
+            for i in range(min_len, len(a)):
+                child = f"{path}.{i}" if path else str(i)
+                changes.append(
+                    FieldChange(path=child, kind="removed", before=copy.deepcopy(a[i]), after=None)
+                )
+            for i in range(min_len, len(b)):
+                child = f"{path}.{i}" if path else str(i)
+                changes.append(
+                    FieldChange(path=child, kind="added", before=None, after=copy.deepcopy(b[i]))
+                )
+            return
         if not strict_equal(a, b):
             changes.append(
                 FieldChange(
@@ -280,11 +305,13 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "") -> StateDiff:
 
 
 def get_by_dotted_path(data: dict[str, Any], path: str) -> tuple[bool, Any]:
-    """Resolve a dotted key path (e.g. 'accounts.acct_1.balance') inside nested dicts.
+    """Resolve a dotted key path (e.g. 'accounts.acct_1.balance') inside nested dicts and lists.
 
     Supports dictionary keys that themselves contain '.' (such as filenames like
-    '/reports/summary.txt' or hostnames) via deterministic backtracking from
-    longest exact key match to shortest segment.
+    '/reports/summary.txt' or hostnames) via deterministic backtracking from longest exact
+    key match to shortest segment, and non-negative integer list indices (e.g. 'tickets.0.status')
+    so relational/append-only list-valued state (CRM tickets, order line items, audit logs) can
+    be addressed precisely instead of only as one opaque whole-list value.
     """
     if not path or not isinstance(data, dict):
         return False, None
@@ -297,6 +324,13 @@ def get_by_dotted_path(data: dict[str, Any], path: str) -> tuple[bool, Any]:
     def _resolve(cur: Any, idx: int) -> tuple[bool, Any]:
         if idx == n:
             return True, cur
+        if isinstance(cur, list):
+            segment = parts[idx]
+            if segment and segment.isascii() and segment.isdigit():
+                list_idx = int(segment)
+                if 0 <= list_idx < len(cur):
+                    return _resolve(cur[list_idx], idx + 1)
+            return False, None
         if not isinstance(cur, dict):
             return False, None
         # Try exact remaining suffix first, then progressively shorter joined segments.

@@ -437,9 +437,19 @@ def generate_starter_cases(
     seed = int(suite.target_config.get("seed", 42))
     difficulty = int(suite.target_config.get("difficulty", 3))
     if suite.target_kind == "plugin" and suite.target_config.get("domain"):
-        from env_factory.cli import default_registry
+        import_path = suite.target_config.get("plugin_import_path")
+        if import_path:
+            import importlib
 
-        plugin_obj = default_registry().get(str(suite.target_config["domain"]))
+            mod_name, _, qualname = str(import_path).partition(":")
+            obj: Any = importlib.import_module(mod_name)
+            for part in qualname.split("."):
+                obj = getattr(obj, part)
+            plugin_obj = obj()
+        else:
+            from env_factory.cli import default_registry
+
+            plugin_obj = default_registry().get(str(suite.target_config["domain"]))
     starter = build_starter_cases(
         suite.target_kind,
         requirement_id=req_id,
