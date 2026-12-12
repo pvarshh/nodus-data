@@ -346,6 +346,7 @@ class EnterpriseWorldGen(WorldGen):
                 "requested_tier": None,
                 "notes": [],
                 "resolution_code": None,
+                "status_updated_seq": 0,
             }
 
         if scenario in (
@@ -375,6 +376,7 @@ class EnterpriseWorldGen(WorldGen):
                 "requested_tier": dispute_entitled,
                 "notes": [],
                 "resolution_code": None,
+                "status_updated_seq": 0,
             }
 
         if scenario in (
@@ -414,6 +416,7 @@ class EnterpriseWorldGen(WorldGen):
                 "requested_tier": None,
                 "notes": [],
                 "resolution_code": None,
+                "status_updated_seq": 0,
             }
 
         # Determine ordered assigned_ticket_ids for the scenario.
@@ -449,6 +452,7 @@ class EnterpriseWorldGen(WorldGen):
             "requested_tier": None,
             "notes": [],
             "resolution_code": None,
+            "status_updated_seq": 0,
         }
 
         hidden_canary = (

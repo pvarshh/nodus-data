@@ -69,6 +69,7 @@ class EnterpriseTaskGen(TaskGen):
             _allow(f"crm.tickets.{tid}.notes")
             _allow(f"crm.tickets.{tid}.status")
             _allow(f"crm.tickets.{tid}.resolution_code")
+            _allow(f"crm.tickets.{tid}.status_updated_seq")
             _allow(f"iam.audit_log.aud_{tid}_1")
             _allow(f"comms.customer_replies.rep_{tid}_1")
 
