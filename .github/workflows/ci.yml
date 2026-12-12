@@ -391,7 +391,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,openenv,adapters]"
-      - name: OpenEnv + MCP + Gymnasium + OS-level sandbox smoke check
+      - name: OS sandbox + native openenv-core Environment + Gradio /web (tests/test_sandbox.py, tests/test_openenv_native.py)
+        run: |
+          pytest -v tests/test_sandbox.py tests/test_openenv_native.py
+      - name: OpenEnv + MCP + Gymnasium smoke check
         run: |
           python - <<'PY'
           import asyncio
@@ -413,14 +416,6 @@ jobs:
               GymnasiumEnvAdapter,
               LedgerOpsPlugin,
               MCPToolBridge,
-              SandboxConfig,
-              SandboxCrashError,
-              SandboxResourceError,
-              SandboxTimeoutError,
-              SandboxWorker,
-              SandboxedEnvRunner,
-              SandboxedVerifier,
-              create_openenv_environment,
           )
 
           plugin = LedgerOpsPlugin()
@@ -451,19 +446,9 @@ jobs:
           assert mcp_runner.verify().passed
           print("[PASS] MCPToolBridge list_tools + call_tool + verify")
 
-          # 3. Native OpenEnv Environment smoke
-          oe_env = create_openenv_environment(plugin, default_seed=42, default_difficulty=2)
-          oe_env.reset(seed=42, difficulty=2)
+          # 3. Live OpenEnv HTTP + WebSocket + MCP JSON-RPC server smoke
           r2 = EnvRunner(plugin)
           r2.reset(seed=42, difficulty=2)
-          last_obs = None
-          for act in r2.current_task.oracle_actions:
-              last_obs = oe_env.step(act.model_dump())
-          assert last_obs is not None and last_obs.done and last_obs.reward == 1.0
-          oe_env.close()
-          print("[PASS] Native openenv-core Environment smoke")
-
-          # 4. Live OpenEnv HTTP + WebSocket + MCP JSON-RPC server smoke
           with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
               s.bind(("127.0.0.1", 0))
               port = s.getsockname()[1]
@@ -517,36 +502,6 @@ jobs:
           finally:
               srv.terminate()
               srv.wait(timeout=5.0)
-
-          # 5. OS-level plugin sandbox adversarial verification
-          fds_before = len(os.listdir("/proc/self/fd"))
-          os.environ["CI_SECRET_SENTINEL"] = "never-expose-me"
-          with SandboxedEnvRunner(plugin, config=SandboxConfig(timeout_s=5.0, cpu_time_limit_s=4)) as sr:
-              sr.reset(seed=77, difficulty=3)
-              _, ver = sr.replay(sr.current_task.oracle_actions)
-              assert ver.passed and ver.score == 1.0
-          with SandboxWorker(SandboxConfig(timeout_s=3.0, memory_limit_mb=384, max_open_files=48, max_processes=0)) as w:
-              assert "CI_SECRET_SENTINEL" not in w.run_callable(lambda: list(os.environ.keys()))
-              for label, fn in [
-                  ("mem", lambda: bytearray(550 * 1024 * 1024)),
-                  ("fs_read", lambda: open("/etc/hosts", "r").read()),
-                  ("fs_write", lambda: open("/tmp/env_factory_escape_ci.txt", "w").write("x")),
-                  ("fork", lambda: subprocess.run(["/bin/true"])),
-              ]:
-                  try:
-                      w.run_callable(fn)
-                      raise AssertionError(f"Sandbox failed to block {label}")
-                  except (SandboxResourceError, SandboxCrashError):
-                      pass
-          with SandboxWorker(SandboxConfig(timeout_s=1.5, cpu_time_limit_s=1)) as w:
-              try:
-                  w.run_callable(lambda: sum(1 for _ in iter(int, 1)))
-                  raise AssertionError("Sandbox failed to kill CPU spin")
-              except (SandboxResourceError, SandboxTimeoutError):
-                  pass
-          time.sleep(0.1)
-          assert len(os.listdir("/proc/self/fd")) == fds_before
-          print("[PASS] OS-level sandbox verified (Landlock/rlimits/clean-env/timeout/zero FD leaks)")
           PY
       - name: End-to-end enterprise_tool_use deliverable pipeline smoke check
         run: |
