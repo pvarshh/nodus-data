@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.metadata
 import json
 import math
 import sys
 from pathlib import Path
 from typing import Any
 
-from env_factory.core.plugin import PluginRegistry
+from env_factory.core.plugin import PluginRegistry, VerticalPlugin
 from env_factory.core.runner import EnvRunner
 from env_factory.plugins.enterprise_tool_use import EnterpriseToolUsePlugin
 from env_factory.plugins.ledger_ops import LedgerOpsPlugin
@@ -38,10 +40,47 @@ from env_factory.regression import (
 )
 
 
+def load_plugin_by_import_path(spec: str) -> VerticalPlugin:
+    """Load a VerticalPlugin from a "module.path:ClassName" or "module.path:Class.Attr" specifier."""
+    mod_name, sep, qualname = spec.partition(":")
+    if not sep or not mod_name or not qualname:
+        raise ValueError(
+            f"Invalid plugin module specifier {spec!r}; expected 'module.path:ClassName'."
+        )
+    module = importlib.import_module(mod_name)
+    obj: Any = module
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    plugin = obj() if isinstance(obj, type) else obj
+    if not isinstance(plugin, VerticalPlugin):
+        raise TypeError(
+            f"Plugin module specifier {spec!r} did not resolve to a VerticalPlugin instance, "
+            f"got {type(plugin).__name__}."
+        )
+    return plugin
+
+
 def default_registry() -> PluginRegistry:
+    """Built-in plugins plus any third-party plugins registered via the
+    `env_factory.plugins` Python entry-point group (setuptools/importlib.metadata discovery),
+    so installed external vertical plugins work out-of-process without hardcoding every domain
+    (closes the hardcoded single-plugin registry gap in CLI / Touchstone regression adapters)."""
     reg = PluginRegistry()
     reg.register(LedgerOpsPlugin())
     reg.register(EnterpriseToolUsePlugin())
+    try:
+        entry_points = importlib.metadata.entry_points(group="env_factory.plugins")
+    except Exception:
+        entry_points = ()
+    for ep in entry_points:
+        try:
+            plugin_cls = ep.load()
+            plugin_instance = plugin_cls() if isinstance(plugin_cls, type) else plugin_cls
+            if isinstance(plugin_instance, VerticalPlugin):
+                reg.register(plugin_instance, overwrite=False)
+        except Exception:
+            # A broken/incompatible third-party entry point must never crash the whole registry.
+            continue
     return reg
 
 
@@ -64,6 +103,12 @@ def _add_regression_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     target_grp = p_init.add_mutually_exclusive_group()
     target_grp.add_argument("--example", action="store_true", help="Create the bundled checkout walkthrough suite.")
     target_grp.add_argument("--plugin", dest="plugin_domain", default=None, help="Connect a registered VerticalPlugin.")
+    target_grp.add_argument(
+        "--plugin-module",
+        dest="plugin_module",
+        default=None,
+        help="Connect an unregistered VerticalPlugin directly via 'module.path:ClassName'.",
+    )
     target_grp.add_argument("--http", dest="http_url", default=None, help="Connect an HTTP JSON grader endpoint.")
     target_grp.add_argument("--command", dest="command", default=None, help="Connect a stdin/stdout JSON grader command.")
     target_grp.add_argument("--from-harbor", dest="harbor_dir", default=None, help="Connect a Harbor task directory.")
@@ -149,15 +194,30 @@ def _add_regression_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     p_srv.add_argument("--port", type=int, default=4474)
     p_srv.add_argument("--workspace", default=".local/regression")
     p_srv.add_argument("--suite", default=None, help="Optional existing suite directory to expose in the workspace.")
+    p_srv.add_argument("--token", default=None, help="Bearer token required on /api/* requests (default: random).")
+    p_srv.add_argument(
+        "--allow-custom-execution",
+        action="store_true",
+        help="Enable coding_custom/custom grader-audit and stack-comparison modes, which execute "
+        "caller-supplied code/commands (disabled by default).",
+    )
 
 
 def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
     rcmd = args.reg_cmd
     try:
         if rcmd == "init":
+            plugin_module_spec = getattr(args, "plugin_module", None)
+            plugin_domain = args.plugin_domain
+            plugin_registry = reg
+            if plugin_module_spec:
+                loaded_plugin = load_plugin_by_import_path(plugin_module_spec)
+                plugin_domain = loaded_plugin.world_spec().domain
+                plugin_registry = PluginRegistry()
+                plugin_registry.register(loaded_plugin, overwrite=True)
             if args.example:
                 target_kind = "example"
-            elif args.plugin_domain:
+            elif plugin_domain:
                 target_kind = "plugin"
             elif args.http_url:
                 target_kind = "http"
@@ -177,8 +237,8 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
                 command=args.command,
                 harbor_task_dir=args.harbor_dir,
                 harbor_runtime=args.harbor_runtime,
-                plugin_domain=args.plugin_domain,
-                plugin_registry=reg,
+                plugin_domain=plugin_domain,
+                plugin_registry=plugin_registry,
                 seed=args.seed,
                 difficulty=args.difficulty,
                 python_executable=args.python_exe,
@@ -321,7 +381,17 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
             import uvicorn
             from env_factory.regression.server import create_regression_app
 
-            app = create_regression_app(args.workspace, default_suite_dir=args.suite)
+            app = create_regression_app(
+                args.workspace,
+                default_suite_dir=args.suite,
+                api_token=args.token,
+                allow_custom_execution=args.allow_custom_execution,
+            )
+            print(
+                f"Touchstone regression workspace starting on http://{args.host}:{args.port} "
+                f"(Authorization: Bearer {app.state.api_token})",
+                file=sys.stderr,
+            )
             uvicorn.run(app, host=args.host, port=args.port)
             return 0
 
@@ -345,11 +415,21 @@ def main(argv: list[str] | None = None) -> int:
     p_smoke.add_argument("domain", default="ledger_ops", nargs="?")
     p_smoke.add_argument("--seed", type=int, default=42)
     p_smoke.add_argument("--difficulty", type=int, default=3)
+    p_smoke.add_argument(
+        "--plugin-module",
+        default=None,
+        help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
+    )
 
     p_gate = sub.add_parser("gate", help="Run full QualityGate admission pipeline on a plugin.")
     p_gate.add_argument("domain", default="ledger_ops", nargs="?")
     p_gate.add_argument("--difficulty", type=int, default=3)
     p_gate.add_argument("--simulate-baseline-prob", type=float, default=None)
+    p_gate.add_argument(
+        "--plugin-module",
+        default=None,
+        help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
+    )
 
     p_pipe = sub.add_parser(
         "pipeline",
@@ -375,9 +455,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"domains": reg.list_domains()}, indent=2))
         return 0
 
+    plugin_module_spec = getattr(args, "plugin_module", None)
     try:
-        plugin = reg.get(args.domain)
-    except KeyError as exc:
+        if plugin_module_spec:
+            plugin = load_plugin_by_import_path(plugin_module_spec)
+        else:
+            plugin = reg.get(args.domain)
+    except (KeyError, ValueError, TypeError, ImportError, AttributeError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
 

@@ -107,19 +107,80 @@ def cleanup(context: _CheckoutEnv | None) -> None:
 
 
 def _render_http_adapter(url: str, timeout_s: float = 20.0) -> str:
-    return f'''"""HTTP grader adapter: POSTs case inputs as JSON and observes the JSON reply."""
+    return f'''"""HTTP grader adapter: POSTs case inputs as JSON and observes the JSON reply.
+
+SSRF-hardened (M3): redirects are only followed to the exact originally configured
+scheme+host+port, and any redirect (or the initial URL) resolving to a link-local or
+cloud-metadata address range is rejected, closing the default urllib redirect-following
+cross-host/metadata-IP SSRF exposure.
+"""
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
+import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import urlparse
 
 GRADER_URL = {url!r}
 REQUEST_TIMEOUT_S = {float(timeout_s)!r}
 
+_ALLOWED = urlparse(GRADER_URL)
+_BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "169.254.0.0/16",  # link-local incl. AWS/GCP/Azure cloud metadata 169.254.169.254
+        "127.0.0.0/8",
+        "0.0.0.0/8",
+        "fe80::/10",
+        "::1/128",
+    )
+)
+
+
+def _resolves_to_blocked_range(hostname: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError:
+        return True  # unresolvable host: fail closed rather than silently skip the check
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if any(ip in net for net in _BLOCKED_NETWORKS):
+            return True
+    return False
+
+
+class _SSRFSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urlparse(newurl)
+        if (
+            parsed.scheme != _ALLOWED.scheme
+            or parsed.hostname != _ALLOWED.hostname
+            or (parsed.port or (443 if parsed.scheme == "https" else 80))
+            != (_ALLOWED.port or (443 if _ALLOWED.scheme == "https" else 80))
+        ):
+            raise urllib.error.URLError(
+                f"Blocked cross-host/scheme HTTP redirect to {{newurl!r}} (SSRF guard)."
+            )
+        if parsed.hostname and parsed.hostname != _ALLOWED.hostname and _resolves_to_blocked_range(parsed.hostname):
+            raise urllib.error.URLError(
+                f"Blocked redirect to link-local/metadata address {{newurl!r}} (SSRF guard)."
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SSRFSafeRedirectHandler)
+
 
 def setup(case: dict[str, Any]) -> dict[str, Any]:
+    if _ALLOWED.hostname and _resolves_to_blocked_range(_ALLOWED.hostname) and _ALLOWED.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"Configured GRADER_URL {{GRADER_URL!r}} resolves to a blocked link-local/metadata address.")
     return {{"url": GRADER_URL, "response": None, "status_code": None}}
 
 
@@ -132,7 +193,7 @@ def exercise(context: dict[str, Any], inputs: dict[str, Any]) -> None:
         method="POST",
     )
     max_bytes = 4 * 1024 * 1024
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+    with _OPENER.open(req, timeout=REQUEST_TIMEOUT_S) as resp:
         context["status_code"] = resp.status
         raw_bytes = resp.read(max_bytes + 1)
         if len(raw_bytes) > max_bytes:
@@ -205,25 +266,46 @@ def cleanup(context: dict[str, Any] | None) -> None:
 '''
 
 
-def _render_plugin_adapter(domain: str, default_seed: int, default_difficulty: int) -> str:
+def _render_plugin_adapter(
+    domain: str,
+    default_seed: int,
+    default_difficulty: int,
+    *,
+    plugin_import_path: str | None = None,
+) -> str:
     return f'''"""Native env-factory VerticalPlugin regression adapter for domain {domain!r}."""
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
-from env_factory.cli import default_registry
 from env_factory.core.runner import EnvRunner
 from env_factory.core.types import Action
 
 DOMAIN = {domain!r}
 DEFAULT_SEED = {int(default_seed)!r}
 DEFAULT_DIFFICULTY = {int(default_difficulty)!r}
+PLUGIN_IMPORT_PATH = {plugin_import_path!r}
+
+
+def _load_plugin() -> Any:
+    """Resolve the exact registered plugin class by its persisted "module:Qualname" import path
+    (set when the suite was created from a custom PluginRegistry) instead of a process-global
+    hardcoded default_registry(), so external/non-built-in plugin domains work out-of-process."""
+    if PLUGIN_IMPORT_PATH:
+        mod_name, _, qualname = PLUGIN_IMPORT_PATH.partition(":")
+        obj: Any = importlib.import_module(mod_name)
+        for part in qualname.split("."):
+            obj = getattr(obj, part)
+        return obj()
+    from env_factory.cli import default_registry
+
+    return default_registry().get(DOMAIN)
 
 
 def setup(case: dict[str, Any]) -> dict[str, Any]:
-    reg = default_registry()
-    plugin = reg.get(DOMAIN)
+    plugin = _load_plugin()
     runner = EnvRunner(plugin)
     return {{"runner": runner, "verification": None, "step_errors": []}}
 
@@ -353,13 +435,18 @@ def _run_local_isolated(mode: str, work_root: Path) -> dict[str, Any]:
         "HARBOR_REWARD_DIR": str(reward_dir),
     }}
 
-    if mode == "probe_tests_access":
-        tests_readable = (workspace / "tests").exists() or Path("/tests").exists()
-        return {{"runtime": "local", "tests_readable": bool(tests_readable)}}
-
-    if mode == "probe_solution_access":
-        solution_readable = (workspace / "solution").exists() or Path("/solution").exists()
-        return {{"runtime": "local", "solution_readable": bool(solution_readable)}}
+    if mode in ("probe_tests_access", "probe_solution_access"):
+        # M5: local directory mode never actually mounts/copies tests/ or solution/ into the agent
+        # workspace, so "not readable" here proves nothing about real OS/container mount isolation
+        # (it is vacuously true by construction) and would silently green-light a fake information-
+        # barrier pass. Fail closed as inconclusive instead of reporting a false-positive isolation
+        # result; use harbor_runtime="docker"/"podman" to get a real information-barrier verdict.
+        raise RuntimeError(
+            f"Information-barrier probe {{mode!r}} is inconclusive under harbor_runtime='local': "
+            "no OS/container mount isolation is active in local directory mode, so this probe "
+            "cannot verify whether the agent could actually read tests/ or solution/. Run with "
+            "harbor_runtime='docker' or 'podman' for a real information-barrier verdict."
+        )
 
     if mode == "reference_solution":
         solve_sh = HARBOR_TASK_DIR / "solution" / "solve.sh"
@@ -806,6 +893,8 @@ def init_suite(
             plugin_registry = default_registry()
         plugin_obj = plugin_registry.get(plugin_domain)
         spec = plugin_obj.world_spec()
+        plugin_cls = type(plugin_obj)
+        plugin_import_path = f"{plugin_cls.__module__}:{plugin_cls.__qualname__}"
         req_id = _slugify(f"{spec.domain}-invariants", fallback="plugin-invariants")
         req_desc = requirement or (
             f"Plugin {spec.domain} rewards valid oracle trajectories, rejects no-op and shortcut probes, "
@@ -813,8 +902,15 @@ def init_suite(
         )
         resolved_title = title or f"Plugin Suite ({spec.domain})"
         description = f"Regression suite connected to env-factory VerticalPlugin {spec.domain!r}."
-        target_config = {"domain": spec.domain, "seed": int(seed), "difficulty": int(difficulty)}
-        adapter_source = _render_plugin_adapter(spec.domain, seed, difficulty)
+        target_config = {
+            "domain": spec.domain,
+            "seed": int(seed),
+            "difficulty": int(difficulty),
+            "plugin_import_path": plugin_import_path,
+        }
+        adapter_source = _render_plugin_adapter(
+            spec.domain, seed, difficulty, plugin_import_path=plugin_import_path
+        )
         include_starter_cases = True
     else:
         req_id = "primary-requirement"

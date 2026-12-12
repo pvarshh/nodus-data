@@ -2,13 +2,16 @@
 
 Defense layers enforced at the operating system level (beyond AST static_audit):
   1. Isolated subprocess in a new process group/session (hard SIGKILL of entire tree on timeout).
-  2. Strict POSIX rlimits: RLIMIT_CPU, RLIMIT_AS (memory), RLIMIT_NOFILE (FDs),
+  2. Strict POSIX rlimits: per-call RLIMIT_CPU budget, RLIMIT_AS (memory), RLIMIT_NOFILE (FDs),
      RLIMIT_NPROC (process/fork cap), RLIMIT_FSIZE (file size), RLIMIT_CORE (0).
   3. Cleaned environment (zero inherited host secrets/tokens; isolated HOME/TMPDIR).
   4. Isolated per-worker temporary working directory (0o700, removed on teardown).
-  5. Linux Landlock LSM filesystem confinement (kernel-enforced EACCES outside sandbox_dir).
+  5. Linux Landlock LSM filesystem confinement (read-write sandbox_dir + read-only Python
+     stdlib/site-packages/shared-libs; kernel-enforced EACCES everywhere else) and Landlock
+     ABI v4+ TCP network confinement (blocking bind/connect).
   6. Unprivileged network namespace isolation (`unshare --user --net`) when supported by kernel.
-  7. Belt-and-suspenders Python sys.addaudithook guard (protects non-Landlock platforms too).
+  7. Belt-and-suspenders Python sys.addaudithook guard (blocks ctypes/dlopen, raw sockets,
+     subprocess/fork, and out-of-sandbox file/FD/sqlite access on non-Landlock platforms too).
   8. Optional Docker container wrapper (`container_image`) for full container isolation.
 """
 
@@ -50,6 +53,7 @@ from env_factory.core.types import (
     StepResult,
     TaskSpec,
     VerificationResult,
+    WorldInstance,
     WorldSpec,
 )
 
@@ -107,6 +111,7 @@ class SandboxConfig(BaseModel):
     enable_landlock: bool = True
     enable_network_namespace: bool = True
     enable_audit_hook: bool = True
+    fail_if_unisolated: bool = False
     container_image: str | None = None
     extra_env: dict[str, str] = Field(default_factory=dict)
     max_ipc_bytes: int = Field(default=32 * 1024 * 1024, ge=4096)
@@ -158,6 +163,7 @@ class SandboxIsolationInfo:
     container_active: bool
     audit_hook_active: bool
     rlimits: dict[str, list[int]]
+    landlock_net_active: bool = False
 
 
 def _probe_unshare_network_namespace() -> bool:
@@ -338,6 +344,7 @@ import re
 import resource
 import struct
 import sys
+import sysconfig
 import traceback
 
 # Isolate binary IPC stdout from any print() calls inside untrusted plugins.
@@ -378,13 +385,87 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def _apply_landlock(sandbox_dir: str) -> tuple[bool, int]:
+def _collect_readonly_runtime_paths(sandbox_dir: str) -> tuple[list[str], list[str]]:
+    sandbox_real = os.path.realpath(sandbox_dir)
+    ro_dirs: set[str] = set()
+    ro_files: set[str] = set()
+
+    sc_paths = sysconfig.get_paths()
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        val = sc_paths.get(key)
+        if val:
+            ro_dirs.add(val)
+
+    for pfx in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        if pfx:
+            lib_sub = os.path.join(pfx, "lib")
+            if os.path.isdir(lib_sub):
+                ro_dirs.add(lib_sub)
+            lib64_sub = os.path.join(pfx, "lib64")
+            if os.path.isdir(lib64_sub):
+                ro_dirs.add(lib64_sub)
+
+    ef_pkg_dir = os.path.dirname(os.path.realpath(env_factory.__file__))
+    ro_dirs.add(ef_pkg_dir)
+
+    for entry in sys.path:
+        if not entry:
+            continue
+        real_e = os.path.realpath(entry)
+        if real_e == sandbox_real or real_e in ("/", "/etc", "/tmp", "/var", "/home", "/root"):
+            continue
+        parts = real_e.split(os.sep)
+        if (
+            "site-packages" in parts
+            or "dist-packages" in parts
+            or any(part.startswith("python3") or part == "Python" for part in parts)
+        ):
+            if os.path.isdir(real_e):
+                ro_dirs.add(real_e)
+            elif os.path.isfile(real_e):
+                ro_files.add(real_e)
+
+    for sys_lib in ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"):
+        if os.path.isdir(sys_lib):
+            ro_dirs.add(sys_lib)
+
+    if os.path.isfile("/etc/ld.so.cache"):
+        ro_files.add("/etc/ld.so.cache")
+
+    resolved_dirs: list[str] = []
+    for d in sorted(ro_dirs):
+        try:
+            rd = os.path.realpath(d)
+            if os.path.isdir(rd) and rd not in ("/", "/etc", "/tmp", "/var", "/home", "/root") and rd != sandbox_real:
+                resolved_dirs.append(rd)
+        except OSError:
+            continue
+
+    resolved_files: list[str] = []
+    for f in sorted(ro_files):
+        try:
+            rf = os.path.realpath(f)
+            if os.path.isfile(rf):
+                resolved_files.append(rf)
+        except OSError:
+            continue
+
+    return sorted(set(resolved_dirs)), sorted(set(resolved_files))
+
+
+def _apply_landlock(
+    sandbox_dir: str,
+    ro_dirs: list[str],
+    ro_files: list[str],
+    *,
+    restrict_network: bool = True,
+) -> tuple[bool, int, bool]:
     if sys.platform != "linux":
-        return False, 0
+        return False, 0, False
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
     except OSError:
-        return False, 0
+        return False, 0, False
 
     SYS_landlock_create_ruleset = 444
     SYS_landlock_add_rule = 445
@@ -395,13 +476,19 @@ def _apply_landlock(sandbox_dir: str) -> tuple[bool, int]:
 
     abi = libc.syscall(SYS_landlock_create_ruleset, None, 0, LANDLOCK_CREATE_RULESET_VERSION)
     if abi <= 0:
-        return False, 0
+        return False, 0, False
 
     if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        return False, 0
+        return False, 0, False
 
-    class LandlockRulesetAttr(ctypes.Structure):
+    class LandlockRulesetAttrV1(ctypes.Structure):
         _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class LandlockRulesetAttrV4(ctypes.Structure):
+        _fields_ = [
+            ("handled_access_fs", ctypes.c_uint64),
+            ("handled_access_net", ctypes.c_uint64),
+        ]
 
     class LandlockPathBeneathAttr(ctypes.Structure):
         _pack_ = 1
@@ -410,35 +497,71 @@ def _apply_landlock(sandbox_dir: str) -> tuple[bool, int]:
             ("parent_fd", ctypes.c_int32),
         ]
 
-    # ABI v1: bits 0..12; ABI v2 adds REFER (bit 13); ABI v3+ adds TRUNCATE (bit 14).
-    handled = (1 << 13) - 1
+    handled_fs = (1 << 13) - 1
     if abi >= 2:
-        handled |= (1 << 13)
+        handled_fs |= (1 << 13)
     if abi >= 3:
-        handled |= (1 << 14)
+        handled_fs |= (1 << 14)
 
-    attr = LandlockRulesetAttr(handled_access_fs=handled)
-    ruleset_fd = libc.syscall(SYS_landlock_create_ruleset, ctypes.byref(attr), ctypes.sizeof(attr), 0)
+    ro_dir_access = ((1 << 0) | (1 << 2) | (1 << 3)) & handled_fs
+    ro_file_access = (1 << 2) & handled_fs
+
+    net_active = False
+    ruleset_fd = -1
+    if abi >= 4 and restrict_network:
+        handled_net = (1 << 0) | (1 << 1)
+        attr_v4 = LandlockRulesetAttrV4(
+            handled_access_fs=handled_fs,
+            handled_access_net=handled_net,
+        )
+        ruleset_fd = libc.syscall(
+            SYS_landlock_create_ruleset, ctypes.byref(attr_v4), ctypes.sizeof(attr_v4), 0
+        )
+        if ruleset_fd >= 0:
+            net_active = True
+
     if ruleset_fd < 0:
-        return False, 0
+        attr_v1 = LandlockRulesetAttrV1(handled_access_fs=handled_fs)
+        ruleset_fd = libc.syscall(
+            SYS_landlock_create_ruleset, ctypes.byref(attr_v1), ctypes.sizeof(attr_v1), 0
+        )
+        if ruleset_fd < 0:
+            return False, 0, False
+
+    def _add_path_rule(path_str: str, access_mask: int) -> bool:
+        try:
+            pfd = os.open(path_str, os.O_PATH | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            rule = LandlockPathBeneathAttr(allowed_access=access_mask, parent_fd=pfd)
+            rc_inner = libc.syscall(
+                SYS_landlock_add_rule,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                ctypes.byref(rule),
+                0,
+            )
+            return rc_inner == 0
+        finally:
+            os.close(pfd)
 
     try:
-        dir_fd = os.open(sandbox_dir, os.O_PATH | os.O_CLOEXEC)
-        try:
-            rule = LandlockPathBeneathAttr(allowed_access=handled, parent_fd=dir_fd)
-            rc = libc.syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(rule), 0)
-            if rc != 0:
-                return False, 0
-        finally:
-            os.close(dir_fd)
+        if not _add_path_rule(sandbox_dir, handled_fs):
+            return False, 0, False
+        for rdir in ro_dirs:
+            _add_path_rule(rdir, ro_dir_access)
+        for rfile in ro_files:
+            _add_path_rule(rfile, ro_file_access)
 
         rc = libc.syscall(SYS_landlock_restrict_self, ruleset_fd, 0)
         if rc != 0:
-            return False, 0
+            return False, 0, False
     finally:
         os.close(ruleset_fd)
 
-    return True, int(abi)
+    del libc
+    return True, int(abi), net_active
 
 
 def _set_clamped_rlimit(res_id: int, soft: int, hard: int) -> list[int] | None:
@@ -454,9 +577,20 @@ def _set_clamped_rlimit(res_id: int, soft: int, hard: int) -> list[int] | None:
         return None
 
 
-def _install_audit_hook(sandbox_dir: str) -> bool:
+def _install_audit_hook(
+    sandbox_dir: str,
+    ro_dirs: list[str],
+    ro_files: list[str],
+    protected_fds: frozenset[int],
+) -> bool:
     sandbox_real = os.path.realpath(sandbox_dir)
     sandbox_prefix = sandbox_real if sandbox_real.endswith(os.sep) else sandbox_real + os.sep
+
+    ro_dir_prefixes = tuple(
+        (d, d if d.endswith(os.sep) else d + os.sep) for d in ro_dirs
+    )
+    ro_file_set = frozenset(ro_files)
+    ef_src_parent = os.path.dirname(os.path.dirname(os.path.realpath(env_factory.__file__)))
 
     _BLOCKED_EXEC_EVENTS = frozenset({
         "subprocess.Popen",
@@ -466,15 +600,29 @@ def _install_audit_hook(sandbox_dir: str) -> bool:
         "os.forkpty",
         "os.exec",
         "os.spawn",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "ctypes.dlsym/handle",
+        "ctypes.CFunctionType",
+        "ctypes.addressof",
+        "ctypes.ObjPtr",
+        "ctypes.string_at",
+        "ctypes.wstring_at",
+        "ctypes.memmove",
+        "ctypes.memset",
+        "socket.__new__",
         "socket.connect",
         "socket.bind",
         "socket.sendto",
         "socket.sendmsg",
+        "urllib.Request",
+        "http.client.connect",
+        "ftplib.connect",
+        "smtplib.connect",
+        "telnetlib.Telnet.open",
+        "webbrowser.open",
     })
-    _PATH_EVENTS = frozenset({
-        "open",
-        "os.listdir",
-        "os.scandir",
+    _WRITE_PATH_EVENTS = frozenset({
         "os.mkdir",
         "os.remove",
         "os.unlink",
@@ -486,26 +634,36 @@ def _install_audit_hook(sandbox_dir: str) -> bool:
         "os.truncate",
         "os.symlink",
         "os.link",
+    })
+    _READ_DIR_EVENTS = frozenset({
+        "os.listdir",
+        "os.scandir",
         "pathlib.Path.glob",
         "pathlib.Path.rglob",
     })
 
-    def _is_within_sandbox(p: object) -> bool:
-        if isinstance(p, int):
-            return True
+    _WRITE_FLAGS = (
+        getattr(os, "O_WRONLY", 1)
+        | getattr(os, "O_RDWR", 2)
+        | getattr(os, "O_CREAT", 64)
+        | getattr(os, "O_TRUNC", 512)
+        | getattr(os, "O_APPEND", 1024)
+    )
+
+    def _decode_path(p: object) -> str | None:
         if isinstance(p, bytes):
             try:
                 p = os.fsdecode(p)
             except Exception:
-                return False
+                return None
         if not isinstance(p, str):
             try:
                 p = os.fspath(p)
             except Exception:
-                return False
-        if not p:
-            return False
-        abs_p = os.path.abspath(p) if not os.path.isabs(p) else p
+                return None
+        return p if p else None
+
+    def _matches_sandbox(abs_p: str) -> bool:
         norm_p = os.path.normpath(abs_p)
         if norm_p == sandbox_real or norm_p.startswith(sandbox_prefix):
             return True
@@ -515,16 +673,96 @@ def _install_audit_hook(sandbox_dir: str) -> bool:
         except Exception:
             return False
 
+    def _matches_readonly(abs_p: str) -> bool:
+        norm_p = os.path.normpath(abs_p)
+        if norm_p == ef_src_parent:
+            return True
+        if norm_p in ro_file_set:
+            return True
+        for d, dpfx in ro_dir_prefixes:
+            if norm_p == d or norm_p.startswith(dpfx):
+                return True
+        try:
+            real_p = os.path.realpath(abs_p)
+        except Exception:
+            return False
+        if real_p in ro_file_set:
+            return True
+        for d, dpfx in ro_dir_prefixes:
+            if real_p == d or real_p.startswith(dpfx):
+                return True
+        return False
+
+    def _is_within_sandbox(p: object, *, allow_readonly: bool = False) -> bool:
+        if isinstance(p, int):
+            if p < 0 or p in protected_fds or p in (0, 1, 2):
+                return False
+            if sys.platform == "linux":
+                try:
+                    fd_target = os.readlink(f"/proc/self/fd/{p}")
+                except OSError:
+                    return False
+                if _matches_sandbox(fd_target):
+                    return True
+                if allow_readonly and _matches_readonly(fd_target):
+                    return True
+                return False
+            return False
+
+        s = _decode_path(p)
+        if s is None:
+            return False
+        abs_p = os.path.abspath(s) if not os.path.isabs(s) else s
+        if _matches_sandbox(abs_p):
+            return True
+        if allow_readonly and _matches_readonly(abs_p):
+            return True
+        return False
+
+    def _is_readonly_open(args: tuple) -> bool:
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        if flags & _WRITE_FLAGS:
+            return False
+        if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "+", "x")):
+            return False
+        return True
+
     def _hook(event: str, args: tuple) -> None:
         if event in _BLOCKED_EXEC_EVENTS:
             raise PermissionError(f"Sandbox audit policy blocked '{event}'")
-        if event in _PATH_EVENTS and args:
+        if event == "sqlite3.connect" and args:
+            db_arg = _decode_path(args[0])
+            if db_arg is None:
+                raise PermissionError("Sandbox audit policy blocked sqlite3.connect with non-path argument")
+            if db_arg == ":memory:":
+                return
+            if db_arg.startswith("file:"):
+                raise PermissionError(f"Sandbox audit policy blocked sqlite3 URI '{db_arg}'")
+            abs_db = os.path.abspath(db_arg) if not os.path.isabs(db_arg) else db_arg
+            if not _matches_sandbox(abs_db):
+                raise PermissionError(f"Sandbox audit policy blocked sqlite3.connect outside sandbox_dir: {db_arg!r}")
+            return
+        if event == "open" and args:
             target = args[0]
-            if not _is_within_sandbox(target):
+            ro_ok = _is_readonly_open(args)
+            if not _is_within_sandbox(target, allow_readonly=ro_ok):
+                raise PermissionError(f"Sandbox audit policy blocked 'open' outside sandbox_dir: {target!r}")
+            return
+        if event in _READ_DIR_EVENTS and args:
+            target = args[0]
+            if not _is_within_sandbox(target, allow_readonly=True):
+                raise PermissionError(f"Sandbox audit policy blocked '{event}' outside sandbox_dir: {target!r}")
+            return
+        if event in _WRITE_PATH_EVENTS and args:
+            target = args[0]
+            if not _is_within_sandbox(target, allow_readonly=False):
                 raise PermissionError(f"Sandbox audit policy blocked '{event}' outside sandbox_dir: {target!r}")
             if event in ("os.rename", "os.replace", "os.symlink", "os.link") and len(args) >= 2:
-                if not _is_within_sandbox(args[1]):
-                    raise PermissionError(f"Sandbox audit policy blocked '{event}' destination outside sandbox_dir: {args[1]!r}")
+                if not _is_within_sandbox(args[1], allow_readonly=False):
+                    raise PermissionError(
+                        f"Sandbox audit policy blocked '{event}' destination outside sandbox_dir: {args[1]!r}"
+                    )
 
     sys.addaudithook(_hook)
     return True
@@ -543,12 +781,19 @@ cfg = json.loads(cfg_raw.decode("utf-8"))
 sandbox_dir = cfg["sandbox_dir"]
 os.chdir(sandbox_dir)
 max_ipc_bytes = int(cfg["max_ipc_bytes"])
+ro_dirs, ro_files = _collect_readonly_runtime_paths(sandbox_dir)
 
-# Step 2: Activate Linux Landlock LSM filesystem confinement BEFORE any untrusted code runs.
+# Step 2: Activate Linux Landlock LSM filesystem (+ ABI v4 TCP) confinement BEFORE untrusted code runs.
 landlock_active = False
 landlock_abi = 0
+landlock_net_active = False
 if cfg.get("enable_landlock", True):
-    landlock_active, landlock_abi = _apply_landlock(sandbox_dir)
+    landlock_active, landlock_abi, landlock_net_active = _apply_landlock(
+        sandbox_dir,
+        ro_dirs,
+        ro_files,
+        restrict_network=bool(cfg.get("enable_network_namespace", True)),
+    )
 
 # Step 3: Apply strict POSIX rlimits.
 active_rlimits = {}
@@ -566,10 +811,36 @@ r = _set_clamped_rlimit(resource.RLIMIT_NOFILE, nofile, nofile)
 if r is not None:
     active_rlimits["RLIMIT_NOFILE"] = r
 
+# Enforce per-call RLIMIT_CPU budget (advancing soft limit before each RPC while preserving hard ceiling
+# so persistent SandboxedEnvRunner workers do not die from cumulative CPU across normal rollouts).
 cpu_s = int(cfg["cpu_time_limit_s"])
-r = _set_clamped_rlimit(resource.RLIMIT_CPU, cpu_s, cpu_s)
-if r is not None:
-    active_rlimits["RLIMIT_CPU"] = r
+_cpu_hard_ceiling: int | None = None
+try:
+    _cur_cpu_soft, _cur_cpu_hard = resource.getrlimit(resource.RLIMIT_CPU)
+    _cpu_hard_ceiling = int(_cur_cpu_hard)
+    _ru0 = resource.getrusage(resource.RUSAGE_SELF)
+    _init_soft = max(cpu_s, int(math.ceil(_ru0.ru_utime + _ru0.ru_stime + cpu_s)))
+    if _cur_cpu_hard != resource.RLIM_INFINITY:
+        _init_soft = min(_init_soft, int(_cur_cpu_hard))
+    resource.setrlimit(resource.RLIMIT_CPU, (_init_soft, _cur_cpu_hard))
+    active_rlimits["RLIMIT_CPU"] = [int(cpu_s), int(_cur_cpu_hard)]
+except (ValueError, OSError, AttributeError):
+    _cpu_hard_ceiling = None
+
+
+def _arm_per_call_cpu_limit() -> None:
+    if _cpu_hard_ceiling is None:
+        return
+    try:
+        ru = resource.getrusage(resource.RUSAGE_SELF)
+        used = ru.ru_utime + ru.ru_stime
+        soft = max(1, int(math.ceil(used + cpu_s)))
+        if _cpu_hard_ceiling != resource.RLIM_INFINITY:
+            soft = min(soft, _cpu_hard_ceiling)
+        resource.setrlimit(resource.RLIMIT_CPU, (soft, _cpu_hard_ceiling))
+    except (ValueError, OSError):
+        pass
+
 
 if hasattr(resource, "RLIMIT_AS"):
     mem_bytes = int(cfg["memory_limit_mb"]) * 1024 * 1024
@@ -586,12 +857,18 @@ if hasattr(resource, "RLIMIT_NPROC"):
 # Step 4: Install belt-and-suspenders Python audit hook.
 audit_hook_active = False
 if cfg.get("enable_audit_hook", True):
-    audit_hook_active = _install_audit_hook(sandbox_dir)
+    audit_hook_active = _install_audit_hook(
+        sandbox_dir,
+        ro_dirs,
+        ro_files,
+        frozenset({_ipc_in_fd, _ipc_out_fd}),
+    )
 
 # Step 5: Signal readiness and active isolation telemetry.
 ready_payload = json.dumps({
     "landlock_active": landlock_active,
     "landlock_abi": landlock_abi,
+    "landlock_net_active": landlock_net_active,
     "audit_hook_active": audit_hook_active,
     "rlimits": active_rlimits,
 }).encode("utf-8")
@@ -611,6 +888,7 @@ while True:
     payload = _read_exact(_ipc_in_fd, length)
     if payload is None:
         break
+    _arm_per_call_cpu_limit()
     try:
         cmd, body = cloudpickle.loads(payload)
         if cmd == "call":
@@ -620,6 +898,49 @@ while True:
             (plugin,) = body
             _runner = env_factory.core.runner.EnvRunner(plugin)
             res = _runner.world_spec
+        elif cmd == "runner_export_state":
+            if _runner is None:
+                raise RuntimeError("SandboxedEnvRunner worker not initialized")
+            res = (
+                copy.deepcopy(_runner._world),
+                copy.deepcopy(_runner._task),
+                copy.deepcopy(_runner._initial_state),
+                _runner._initial_state_hash,
+                _runner._store.read() if _runner._store is not None else None,
+                copy.deepcopy(_runner._trace),
+                _runner._step_index,
+                _runner._terminated,
+                _runner._truncated,
+                copy.deepcopy(_runner._last_verification),
+            )
+        elif cmd == "runner_import_state":
+            if _runner is None:
+                raise RuntimeError("SandboxedEnvRunner worker not initialized")
+            (
+                w_val,
+                t_val,
+                init_s,
+                init_h,
+                cur_s,
+                tr_val,
+                s_idx,
+                term_val,
+                trunc_val,
+                last_ver,
+            ) = body
+            _runner._world = copy.deepcopy(w_val)
+            _runner._task = copy.deepcopy(t_val)
+            _runner._initial_state = copy.deepcopy(init_s)
+            _runner._initial_state_hash = init_h
+            _runner._store = (
+                env_factory.core.state.StateStore(cur_s) if cur_s is not None else None
+            )
+            _runner._trace = list(copy.deepcopy(tr_val))
+            _runner._step_index = int(s_idx)
+            _runner._terminated = bool(term_val)
+            _runner._truncated = bool(trunc_val)
+            _runner._last_verification = copy.deepcopy(last_ver)
+            res = True
         elif cmd == "runner_op":
             method_name, args, kwargs = body
             if _runner is None:
@@ -936,6 +1257,7 @@ class SandboxWorker:
                     "max_processes": cfg.max_processes,
                     "max_file_size_mb": cfg.max_file_size_mb,
                     "enable_landlock": cfg.enable_landlock and (not container_active),
+                    "enable_network_namespace": cfg.enable_network_namespace and (not container_active),
                     "enable_audit_hook": cfg.enable_audit_hook,
                     "max_ipc_bytes": cfg.max_ipc_bytes,
                 }
@@ -972,16 +1294,29 @@ class SandboxWorker:
                     f"Sandbox worker exited during startup (returncode={rc}){detail}"
                 ) from exc
             meta = json.loads(meta_raw.decode("utf-8"))
+            landlock_active = bool(meta.get("landlock_active", False))
+            landlock_net_active = bool(meta.get("landlock_net_active", False))
             self._isolation_info = SandboxIsolationInfo(
                 pid=self._proc.pid,
                 sandbox_dir=self._sandbox_dir,
-                landlock_active=bool(meta.get("landlock_active", False)),
+                landlock_active=landlock_active,
                 landlock_abi=int(meta.get("landlock_abi", 0)),
                 network_namespace_active=netns_active,
                 container_active=container_active,
                 audit_hook_active=bool(meta.get("audit_hook_active", False)),
                 rlimits=dict(meta.get("rlimits", {})),
+                landlock_net_active=landlock_net_active,
             )
+            if cfg.fail_if_unisolated and not container_active:
+                missing_layers: list[str] = []
+                if cfg.enable_landlock and not landlock_active:
+                    missing_layers.append("filesystem (Landlock LSM)")
+                if cfg.enable_network_namespace and not (netns_active or landlock_net_active):
+                    missing_layers.append("network (unshare --net or Landlock ABI v4)")
+                if missing_layers:
+                    raise SandboxResourceError(
+                        f"Kernel isolation unavailable while fail_if_unisolated=True: {', '.join(missing_layers)}"
+                    )
         except BaseException:
             self.close()
             raise
@@ -1109,6 +1444,10 @@ class SandboxedEnvRunner:
             raise
 
     @property
+    def plugin(self) -> VerticalPlugin:
+        return self._plugin
+
+    @property
     def world_spec(self) -> WorldSpec:
         return self._world_spec
 
@@ -1117,25 +1456,49 @@ class SandboxedEnvRunner:
         return self._worker.isolation_info
 
     @property
-    def state(self) -> dict[str, Any]:
-        return self._worker._rpc("runner_op", ("__get_state__", (), {}))
+    def current_world(self) -> WorldInstance:
+        return self._worker._rpc("runner_op", ("__get_world__", (), {}))
 
     @property
     def current_task(self) -> TaskSpec:
         return self._worker._rpc("runner_op", ("__get_task__", (), {}))
 
     @property
+    def state(self) -> dict[str, Any]:
+        return self._worker._rpc("runner_op", ("__get_state__", (), {}))
+
+    @property
     def is_done(self) -> bool:
         return bool(self._worker._rpc("runner_op", ("__is_done__", (), {})))
 
-    def reset(self, seed: int = 0, *, difficulty: int = 1) -> Observation:
-        return self._worker._rpc("runner_op", ("reset", (seed,), {"difficulty": difficulty}))
+    def reset(
+        self,
+        seed: int = 0,
+        *,
+        difficulty: int = 1,
+        world: WorldInstance | None = None,
+        task: TaskSpec | None = None,
+    ) -> Observation:
+        return self._worker._rpc(
+            "runner_op",
+            ("reset", (seed,), {"difficulty": difficulty, "world": world, "task": task}),
+        )
 
     def step(self, action: Action | dict[str, Any], *, timeout_s: float | None = None) -> StepResult:
         return self._worker._rpc("runner_op", ("step", (action,), {}), timeout_s=timeout_s)
 
     def verify(self, *, timeout_s: float | None = None) -> VerificationResult:
         return self._worker._rpc("runner_op", ("verify", (), {}), timeout_s=timeout_s)
+
+    def clone(self) -> SandboxedEnvRunner:
+        exported = self._worker._rpc("runner_export_state", ())
+        cloned = SandboxedEnvRunner(self._plugin, config=self._config)
+        try:
+            cloned._worker._rpc("runner_import_state", exported)
+        except BaseException:
+            cloned.close()
+            raise
+        return cloned
 
     def snapshot(self) -> Snapshot:
         return self._worker._rpc("runner_op", ("snapshot", (), {}))

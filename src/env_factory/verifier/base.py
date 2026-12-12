@@ -172,7 +172,9 @@ class CompositeVerifier(Verifier):
 
         init_hash = canonical_hash(initial_state)
         final_hash = canonical_hash(final_state)
-        diff = compute_state_diff(initial_state, final_state)
+        # deep_lists=True: list-valued state (CRM tickets, order line items, audit logs) diffs
+        # per-index element instead of collapsing into one opaque whole-list change (closes H2).
+        diff = compute_state_diff(initial_state, final_state, deep_lists=True)
         ctx_mut_hash = _context_mutables_hash(trace, task, world_spec, diff)
         ctx = VerifyContext(
             initial_state=initial_state,

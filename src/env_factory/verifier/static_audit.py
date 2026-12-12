@@ -13,6 +13,7 @@ import ast
 import dis
 import functools
 import inspect
+import string
 import sys
 import textwrap
 from dataclasses import dataclass
@@ -90,6 +91,38 @@ _FORBIDDEN_IMPORTS: dict[str, tuple[str, str]] = {
     "shutil": ("NO_FILESYSTEM_IO", "Filesystem operations via shutil are forbidden in verifiers."),
     "tempfile": ("NO_FILESYSTEM_IO", "Filesystem operations via tempfile are forbidden in verifiers."),
     "glob": ("NO_FILESYSTEM_IO", "Filesystem operations via glob are forbidden in verifiers."),
+    # Filesystem/DB/archive/low-level-IO stdlib modules (H1 bypass closure).
+    "sqlite3": ("NO_FILESYSTEM_IO", "SQLite database access is forbidden in deterministic verifiers."),
+    "_sqlite3": ("NO_FILESYSTEM_IO", "SQLite database access is forbidden in deterministic verifiers."),
+    "dbm": ("NO_FILESYSTEM_IO", "DBM database access is forbidden in deterministic verifiers."),
+    "linecache": ("NO_FILESYSTEM_IO", "Filesystem line-cache access via linecache is forbidden in verifiers."),
+    "tarfile": ("NO_FILESYSTEM_IO", "Archive filesystem access via tarfile is forbidden in verifiers."),
+    "zipfile": ("NO_FILESYSTEM_IO", "Archive filesystem access via zipfile is forbidden in verifiers."),
+    "gzip": ("NO_FILESYSTEM_IO", "Filesystem compression I/O via gzip is forbidden in verifiers."),
+    "bz2": ("NO_FILESYSTEM_IO", "Filesystem compression I/O via bz2 is forbidden in verifiers."),
+    "lzma": ("NO_FILESYSTEM_IO", "Filesystem compression I/O via lzma is forbidden in verifiers."),
+    "fileinput": ("NO_FILESYSTEM_IO", "Filesystem access via fileinput is forbidden in verifiers."),
+    "filecmp": ("NO_FILESYSTEM_IO", "Filesystem access via filecmp is forbidden in verifiers."),
+    "mmap": ("NO_FILESYSTEM_IO", "Memory-mapped filesystem access via mmap is forbidden in verifiers."),
+    "io": ("NO_FILESYSTEM_IO", "Low-level I/O via io is forbidden in deterministic verifiers."),
+    "_io": ("NO_FILESYSTEM_IO", "Low-level I/O via _io is forbidden in deterministic verifiers."),
+    "fcntl": ("NO_FILESYSTEM_IO", "Low-level file control via fcntl is forbidden in verifiers."),
+    "select": ("NO_FILESYSTEM_IO", "Low-level I/O multiplexing via select is forbidden in verifiers."),
+    "selectors": ("NO_FILESYSTEM_IO", "Low-level I/O multiplexing via selectors is forbidden in verifiers."),
+    "resource": ("NO_FILESYSTEM_IO", "OS resource introspection via resource is forbidden in verifiers."),
+    "pwd": ("NO_FILESYSTEM_IO", "System user database access via pwd is forbidden in verifiers."),
+    "grp": ("NO_FILESYSTEM_IO", "System group database access via grp is forbidden in verifiers."),
+    "spwd": ("NO_FILESYSTEM_IO", "Shadow password database access via spwd is forbidden in verifiers."),
+    "stat": ("NO_FILESYSTEM_IO", "Filesystem stat access via stat is forbidden in verifiers."),
+    "posix": ("NO_FILESYSTEM_IO", "Direct posix module access is forbidden in deterministic verifiers."),
+    "nt": ("NO_FILESYSTEM_IO", "Direct nt module access is forbidden in deterministic verifiers."),
+    "posixpath": ("NO_FILESYSTEM_IO", "Direct posixpath module access is forbidden in deterministic verifiers."),
+    "ntpath": ("NO_FILESYSTEM_IO", "Direct ntpath module access is forbidden in deterministic verifiers."),
+    "genericpath": ("NO_FILESYSTEM_IO", "Direct genericpath module access is forbidden in deterministic verifiers."),
+    "fnmatch": ("NO_FILESYSTEM_IO", "Filesystem pattern matching via fnmatch is forbidden in verifiers."),
+    "configparser": ("NO_FILESYSTEM_IO", "Config file access via configparser is forbidden in verifiers."),
+    "netrc": ("NO_FILESYSTEM_IO", "Credential file access via netrc is forbidden in verifiers."),
+    "plistlib": ("NO_FILESYSTEM_IO", "Plist filesystem access via plistlib is forbidden in verifiers."),
 }
 
 _FORBIDDEN_SUBMODULE_IMPORTS: dict[str, tuple[str, str]] = {
@@ -169,11 +202,23 @@ _FORBIDDEN_DUNDER_ATTRS: set[str] = {
     "__import__",
     "__bases__",
     "__mro__",
+    "__dict__",
+    "__class__",
+    "__init_subclass__",
+    "__getattribute__",
+    "__reduce__",
+    "__reduce_ex__",
     "gi_frame",
+    "gi_code",
     "f_globals",
     "f_builtins",
+    "f_back",
+    "f_locals",
+    "f_code",
     "cr_frame",
+    "cr_code",
     "ag_frame",
+    "ag_code",
 }
 
 _CLOCK_FUNCS: set[str] = {
@@ -228,7 +273,18 @@ _DANGEROUS_REFLECTION_ATTRS: set[str] = (
 
 _VERIFIER_FUNC_NAMES: set[str] = {"verify", "evaluate", "score"}
 
-_MUTABLE_DEFAULT_CALLS: set[str] = {"list", "dict", "set", "bytearray"}
+_MUTABLE_DEFAULT_CALLS: set[str] = {
+    "list",
+    "dict",
+    "set",
+    "bytearray",
+    "deque",
+    "Counter",
+    "defaultdict",
+    "OrderedDict",
+    "ChainMap",
+    "SimpleNamespace",
+}
 
 
 def _dotted_expr(node: ast.AST) -> str | None:
@@ -342,6 +398,10 @@ def _is_constant_literal(node: ast.AST, local_consts: dict[str, Any]) -> tuple[b
         if ok_t and ok_b and ok_o:
             return True, (body_val if test_val else orelse_val)
         return False, None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords and not node.args:
+        helper_key = f"__func__{node.func.id}"
+        if helper_key in local_consts:
+            return True, local_consts[helper_key]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
         fn = node.func.id
         if fn in {"bool", "int", "float"} and len(node.args) == 1:
@@ -486,22 +546,54 @@ def _collect_local_consts(body: list[ast.stmt]) -> dict[str, Any]:
                 if ok:
                     local_consts[sub.target.id] = val
 
+    def _bind_name_target(target: ast.Name, ok: bool, val: Any) -> None:
+        if ok:
+            local_consts[target.id] = val
+        else:
+            local_consts.pop(target.id, None)
+
+    def _bind_target(target: ast.expr, ok: bool, val: Any) -> None:
+        if isinstance(target, ast.Name):
+            _bind_name_target(target, ok, val)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if ok and isinstance(val, tuple) and len(val) == len(target.elts) and not any(
+                isinstance(e, ast.Starred) for e in target.elts
+            ):
+                for elt, sub_val in zip(target.elts, val):
+                    _bind_target(elt, True, sub_val)
+            else:
+                for elt in target.elts:
+                    if isinstance(elt, ast.Name):
+                        local_consts.pop(elt.id, None)
+                    elif isinstance(elt, (ast.Tuple, ast.List)):
+                        _bind_target(elt, False, None)
+
     def _visit(stmts: list[ast.stmt]) -> None:
         for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Nested helper functions that unconditionally return a constant are themselves
+                # constant-foldable call targets (closes helper-delegated HARDCODED_SUCCESS bypass).
+                nested_returns = _collect_direct_returns(
+                    [s for s in stmt.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+                )
+                if nested_returns and not _has_direct_raise_or_assert(stmt.body):
+                    nested_consts = {**local_consts, **_collect_local_consts(stmt.body)}
+                    checked = [_is_hardcoded_success_value(r.value, nested_consts) for r in nested_returns]
+                    is_const, val0 = _is_constant_literal(nested_returns[0].value, nested_consts)
+                    if is_const and all(
+                        _is_constant_literal(r.value, nested_consts) == (True, val0) for r in nested_returns
+                    ):
+                        local_consts[f"__func__{stmt.name}"] = val0
                 continue
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            if isinstance(stmt, ast.ClassDef):
+                continue
+            if isinstance(stmt, ast.Assign):
                 ok, val = _is_constant_literal(stmt.value, local_consts)
-                if ok:
-                    local_consts[stmt.targets[0].id] = val
-                else:
-                    local_consts.pop(stmt.targets[0].id, None)
+                for t in stmt.targets:
+                    _bind_target(t, ok, val)
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
                 ok, val = _is_constant_literal(stmt.value, local_consts)
-                if ok:
-                    local_consts[stmt.target.id] = val
-                else:
-                    local_consts.pop(stmt.target.id, None)
+                _bind_name_target(stmt.target, ok, val)
             for child in ast.iter_child_nodes(stmt):
                 if isinstance(child, ast.expr):
                     _walk_expr(child)
@@ -705,6 +797,110 @@ def _audit_module_mutable_mutations(
     _visit(fn.body)
 
 
+def _audit_attribute_mutable_state(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    add_fn: Any,
+) -> None:
+    """Flag class-attribute / function-attribute mutable state (H1 bypasses 2 & 3):
+    e.g. `CounterBox.n += 1`, `verify.calls = 0`, `self.cache.append(x)` outside __init__.
+    `self.<attr> = ...` (plain assignment, not subscript/augmented) is allowed only inside
+    __init__/__new__/__post_init__ on the instance's own first parameter.
+    """
+    is_ctor = fn.name in {"__init__", "__new__", "__post_init__"}
+    all_args = list(fn.args.posonlyargs) + list(fn.args.args)
+    first_arg = all_args[0].arg if all_args else None
+
+    def _attr_root(expr: ast.AST) -> str | None:
+        cur = expr
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    def _is_allowed_ctor_assign(target: ast.Attribute) -> bool:
+        return (
+            is_ctor
+            and first_arg is not None
+            and isinstance(target.value, ast.Name)
+            and target.value.id == first_arg
+        )
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Attribute) and not _is_allowed_ctor_assign(t):
+                        add_fn(
+                            "NO_MUTABLE_STATE",
+                            "error",
+                            stmt.lineno,
+                            f"Function '{fn.name}' mutates attribute state via assignment to "
+                            f"'{_attr_root(t) or '<expr>'}.{t.attr}', breaking verifier purity.",
+                        )
+                    elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute):
+                        add_fn(
+                            "NO_MUTABLE_STATE",
+                            "error",
+                            stmt.lineno,
+                            f"Function '{fn.name}' mutates attribute container '{_attr_root(t.value) or '<expr>'}"
+                            f".{t.value.attr}' via subscript assignment.",
+                        )
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Attribute):
+                add_fn(
+                    "NO_MUTABLE_STATE",
+                    "error",
+                    stmt.lineno,
+                    f"Function '{fn.name}' mutates attribute state '{_attr_root(stmt.target) or '<expr>'}"
+                    f".{stmt.target.attr}' in place via augmented assignment.",
+                )
+            elif isinstance(stmt, ast.Delete):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Attribute):
+                        add_fn(
+                            "NO_MUTABLE_STATE",
+                            "error",
+                            stmt.lineno,
+                            f"Function '{fn.name}' deletes attribute state "
+                            f"'{_attr_root(t) or '<expr>'}.{t.attr}'.",
+                        )
+            skip_ids: set[int] = set()
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    for inner in ast.walk(sub):
+                        skip_ids.add(id(inner))
+            for child in ast.walk(stmt):
+                if id(child) in skip_ids:
+                    continue
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr in _MUTATING_CONTAINER_METHODS
+                    and isinstance(child.func.value, ast.Attribute)
+                ):
+                    recv = child.func.value
+                    if not (is_ctor and isinstance(recv.value, ast.Name) and recv.value.id == first_arg):
+                        add_fn(
+                            "NO_MUTABLE_STATE",
+                            "error",
+                            child.lineno,
+                            f"Function '{fn.name}' mutates attribute container "
+                            f"'{_attr_root(recv) or '<expr>'}.{recv.attr}' via .{child.func.attr}().",
+                        )
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list):
+                    _visit(sub)
+            if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for h in stmt.handlers:
+                    _visit(h.body)
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _visit(case.body)
+
+    _visit(fn.body)
+
+
 def _is_mutable_default_expr(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -745,6 +941,7 @@ def _audit_direct_try_swallowing(
 def _audit_function_hardcoded_success(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     findings: list[StaticAuditFinding],
+    module_consts: dict[str, Any] | None = None,
 ) -> None:
     non_doc_body = [
         stmt
@@ -763,7 +960,7 @@ def _audit_function_hardcoded_success(
     )
     param_names = {a.arg for a in all_args if a.arg not in {"self", "cls"}}
 
-    local_consts = _collect_local_consts(non_doc_body)
+    local_consts = {**(module_consts or {}), **_collect_local_consts(non_doc_body)}
     _audit_direct_try_swallowing(non_doc_body, local_consts, findings)
     returns = _collect_direct_returns(non_doc_body)
     if not returns:
@@ -985,8 +1182,13 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
 
     module_mutable_vars = _collect_module_mutable_vars(tree.body)
 
+    # Collect module-level helper functions that unconditionally return a constant, so that
+    # `def verify(s): return _helper()` resolves `_helper()` as a constant (closes helper-delegated
+    # HARDCODED_SUCCESS bypass). Fixpoint over a few passes resolves chained helper delegation.
+    module_consts = _collect_local_consts(tree.body)
+
     # Audit module-level try/except blocks with module-level constants.
-    _audit_direct_try_swallowing(tree.body, _collect_local_consts(tree.body), findings)
+    _audit_direct_try_swallowing(tree.body, module_consts, findings)
 
     # Pass 2: audit calls, names, attributes, subscripts, mutable state, control flow, and functions.
     for node in ast.walk(tree):
@@ -1011,6 +1213,23 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                     "error",
                     node.lineno,
                     "Iterating directly over an unsorted set is non-deterministic; wrap in sorted(...).",
+                )
+
+        elif isinstance(node, ast.comprehension):
+            iter_expr = node.iter
+            is_wrapped_call = (
+                isinstance(iter_expr, ast.Call)
+                and isinstance(iter_expr.func, ast.Name)
+                and iter_expr.func.id in {"enumerate", "zip", "reversed", "list", "tuple", "sorted"}
+                and len(iter_expr.args) >= 1
+                and _is_set_expr(iter_expr.args[0], set_vars)
+            )
+            if _is_set_expr(iter_expr, set_vars) or is_wrapped_call:
+                _add(
+                    "NON_DETERMINISTIC_SET_ORDER",
+                    "error",
+                    getattr(iter_expr, "lineno", node.lineno if hasattr(node, "lineno") else 0) or 0,
+                    "Iterating over an unsorted set in a comprehension/generator is non-deterministic; wrap in sorted(...).",
                 )
 
         elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
@@ -1067,6 +1286,22 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         node.lineno,
                         "Dynamic subscript access on builtins/scope/sys is disallowed in verifiers.",
                     )
+            # Flag ANY subscript keyed by a dunder/reflection attribute name regardless of receiver
+            # (e.g. `type.__dict__["__subclasses__"](object)`, `x.__dict__["eval"]`), closing the
+            # __dict__-indexing bypass of the plain ast.Attribute dunder check.
+            elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                key = node.slice.value
+                if (
+                    key in _FORBIDDEN_DUNDER_ATTRS
+                    or key in _DANGEROUS_REFLECTION_ATTRS
+                    or (key.startswith("__") and key.endswith("__"))
+                ):
+                    _add(
+                        "NO_DYNAMIC_REFLECTION",
+                        "error",
+                        node.lineno,
+                        f"Dynamic reflection-key subscript {key!r} is forbidden in deterministic verifiers.",
+                    )
             # Flag indexing directly into list(set_expr)[0] / tuple(set_expr)[0]
             if (
                 isinstance(node.value, ast.Call)
@@ -1088,6 +1323,35 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
             leaf_name = resolved.split(".")[-1] if resolved else (
                 node.func.attr if isinstance(node.func, ast.Attribute) else ""
             )
+
+            # Check str.format()/format_map() field-expression dunder reflection bypasses
+            # (e.g. "{0.__init__.__globals__}".format(verify)), which hide attribute traversal
+            # inside opaque string templates invisible to plain ast.Attribute walking.
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"format", "format_map"}
+            ):
+                const_ok, const_fmt = _is_constant_literal(node.func.value, {})
+                suspicious_template = False
+                if const_ok and isinstance(const_fmt, str):
+                    try:
+                        for _, field_name, _, _ in string.Formatter().parse(const_fmt):
+                            if field_name and ("__" in field_name or ".__" in field_name or "[__" in field_name):
+                                suspicious_template = True
+                                break
+                    except (ValueError, IndexError, KeyError):
+                        suspicious_template = True
+                else:
+                    # Non-constant (dynamically built) format template receiver: cannot prove safety.
+                    suspicious_template = True
+                if suspicious_template:
+                    _add(
+                        "NO_DYNAMIC_REFLECTION",
+                        "error",
+                        node.lineno,
+                        "str.format()/format_map() with a dunder/reflection field or non-constant "
+                        "template is forbidden in deterministic verifiers.",
+                    )
 
             # Check getattr(...) reflection bypasses (including dynamic/computed attribute names).
             if leaf_name == "getattr" and len(node.args) >= 2:
@@ -1141,6 +1405,19 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                     "error",
                     node.lineno,
                     "next(iter(<set>)) depends on hash iteration order; use min()/sorted().",
+                )
+
+            # Check enumerate(<set>)/zip(<set>, ...)/reversed(<set>) direct calls (non-comprehension form).
+            if (
+                leaf_name in {"enumerate", "zip", "reversed", "map", "filter"}
+                and node.args
+                and any(_is_set_expr(a, set_vars) for a in node.args)
+            ):
+                _add(
+                    "NON_DETERMINISTIC_SET_ORDER",
+                    "error",
+                    node.lineno,
+                    f"{leaf_name}(<set>) depends on unsorted set iteration order; wrap in sorted(...).",
                 )
 
             # Check bare filesystem existence checks (os.path.exists, aliased exists, Path.exists, p.exists).
@@ -1199,8 +1476,9 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         node.lineno,
                         f"Function '{node.name}' uses a mutable default argument, breaking purity/idempotency.",
                     )
-            _audit_function_hardcoded_success(node, findings)
+            _audit_function_hardcoded_success(node, findings, module_consts)
             _audit_module_mutable_mutations(node, module_mutable_vars, _add)
+            _audit_attribute_mutable_state(node, _add)
 
         elif isinstance(node, ast.Lambda):
             for default in list(node.args.defaults) + list(node.args.kw_defaults):

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import errno
 import fcntl
 import hashlib
 import io
 import json
 import os
 import math
+import shutil
+import socket
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -93,9 +97,73 @@ def _get_thread_lock(key: str) -> threading.Lock:
         return lock
 
 
+# errno values where fcntl.flock cannot provide real cross-node mutual exclusion: unsupported
+# locking on the mount (ENOLCK, EOPNOTSUPP/ENOTSUP) or certain FUSE/overlay/object-backed mounts
+# that reject the fcntl entirely (EINVAL). Seen in practice on Lustre without "-o flock", NFSv3
+# without rpc.statd/lockd, and some FUSE/S3 mounts (H7).
+_FLOCK_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
+    {errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.EINVAL}
+)
+_LOCKDIR_STALE_SECONDS = 300.0
+_LOCKDIR_POLL_INTERVAL_S = 0.05
+
+
 @contextlib.contextmanager
-def acquire_file_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire a process-local thread lock + cross-process fcntl.flock on lock_path."""
+def _acquire_lockdir_fallback(resolved: Path, *, wait_timeout_s: float = 0.0) -> Iterator[None]:
+    """Atomic mkdir-based cross-node lock for filesystems where fcntl.flock is unavailable or a
+    no-op (Lustre without -o flock, NFSv3 without lockd/statd, FUSE/S3 mounts). os.mkdir() is
+    atomic on POSIX-compliant filesystems including these, unlike fcntl.flock.
+
+    Writes a lease file (hostname + pid + heartbeat) inside the lock directory; a lease whose
+    heartbeat is older than _LOCKDIR_STALE_SECONDS is treated as an abandoned/crashed holder and
+    may be stolen, preventing a permanently wedged suite after a hard node failure.
+    """
+    lockdir = resolved.with_name(resolved.name + ".lockdir")
+    lease_path = lockdir / "lease.json"
+    deadline = time.monotonic() + max(0.0, wait_timeout_s)
+    holder_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    while True:
+        try:
+            lockdir.mkdir(parents=False, exist_ok=False)
+            lease_path.write_text(
+                json.dumps({"holder": holder_id, "acquired_at": time.time()}), encoding="utf-8"
+            )
+            break
+        except FileExistsError:
+            stolen = False
+            try:
+                existing = json.loads(lease_path.read_text(encoding="utf-8"))
+                age = time.time() - float(existing.get("acquired_at", time.time()))
+                if age > _LOCKDIR_STALE_SECONDS:
+                    shutil.rmtree(lockdir, ignore_errors=True)
+                    stolen = True
+            except (OSError, ValueError, TypeError):
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(lockdir, ignore_errors=True)
+                stolen = True
+            if stolen:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SuiteLockError(
+                    f"Suite lock {resolved} is held by another node (lockdir fallback; "
+                    f"flock unsupported on this filesystem)."
+                )
+            time.sleep(min(_LOCKDIR_POLL_INTERVAL_S, remaining))
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(lockdir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def acquire_file_lock(lock_path: Path, *, wait_timeout_s: float = 0.0) -> Iterator[None]:
+    """Acquire a process-local thread lock + cross-process fcntl.flock on lock_path.
+
+    Falls back to an atomic mkdir-based lockdir (see _acquire_lockdir_fallback) when the mount
+    does not support real fcntl.flock mutual exclusion (H7).
+    """
     resolved = lock_path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tlock = _get_thread_lock(str(resolved))
@@ -103,6 +171,15 @@ def acquire_file_lock(lock_path: Path) -> Iterator[None]:
         fd = os.open(str(resolved), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                with _acquire_lockdir_fallback(resolved, wait_timeout_s=wait_timeout_s):
+                    yield
+                return
+            raise
+        try:
             yield
         finally:
             with contextlib.suppress(OSError):
@@ -166,6 +243,14 @@ class RegressionStore:
     def training_log_path(self) -> Path:
         return self.evidence_dir / "training.jsonl"
 
+    @property
+    def training_dir(self) -> Path:
+        """Per-session training record directory (H7): each node/session writes its own
+        atomically-renamed <session_id>.json file instead of appending to one shared JSONL file,
+        which silently corrupts on shared filesystems that only provide node-local (or no)
+        fcntl.flock semantics (Lustre without -o flock, NFSv3 without lockd, FUSE/S3 mounts)."""
+        return self.evidence_dir / "training"
+
     def exists(self) -> bool:
         return self.suite_path.is_file() and self.adapter_path.is_file()
 
@@ -205,6 +290,7 @@ class RegressionStore:
                     fallback = self.evidence_dir / self.LOCK_FILE
                     fd = os.open(str(fallback), os.O_CREAT | os.O_RDWR, 0o644)
             deadline = time.monotonic() + float(wait_timeout_s)
+            use_lockdir_fallback = False
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -216,7 +302,23 @@ class RegressionStore:
                             f"Suite {self.suite_dir} is locked by another running check."
                         ) from exc
                     time.sleep(min(0.02, remaining))
-            yield
+                except OSError as exc:
+                    if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                        # Mount does not support real fcntl.flock mutual exclusion (H7: Lustre
+                        # without -o flock, NFSv3 without lockd, FUSE/S3 mounts); fall back to an
+                        # atomic mkdir-based lockdir for genuine cross-node exclusion.
+                        use_lockdir_fallback = True
+                        break
+                    raise
+            if use_lockdir_fallback:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                fd = None
+                remaining = max(0.0, deadline - time.monotonic())
+                with _acquire_lockdir_fallback(candidate_lock, wait_timeout_s=remaining):
+                    yield
+            else:
+                yield
         except SuiteLockError:
             raise
         except OSError as exc:
@@ -482,24 +584,37 @@ class RegressionStore:
         return runs
 
     def append_training_session(self, record: TrainingSessionRecord) -> None:
+        """Record one training session as its own atomically-written file (H7), named by its
+        content-addressed, filesystem-safe session_id so concurrent multi-node writers can never
+        interleave or corrupt each other's records even without working cross-node fcntl.flock."""
+        safe_session_id = validate_safe_id(record.session_id, "session_id")
         with self._acquire_meta_lock():
-            self.evidence_dir.mkdir(parents=True, exist_ok=True)
-            with self.training_log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record.model_dump(mode="json"), sort_keys=True) + "\n")
-                fh.flush()
+            self.training_dir.mkdir(parents=True, exist_ok=True)
+            text = json.dumps(record.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+            _atomic_write_text(self.training_dir / f"{safe_session_id}.json", text)
 
     def list_training_sessions(self) -> list[TrainingSessionRecord]:
-        if not self.training_log_path.is_file():
-            return []
-        out: list[TrainingSessionRecord] = []
-        for line in self.training_log_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                out.append(TrainingSessionRecord.model_validate(json.loads(stripped)))
-            except Exception:
-                continue
+        by_session_id: dict[str, TrainingSessionRecord] = {}
+        if self.training_dir.is_dir():
+            for path in sorted(self.training_dir.glob("*.json")):
+                try:
+                    rec = TrainingSessionRecord.model_validate(json.loads(path.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
+                by_session_id[rec.session_id] = rec
+        # Legacy shared training.jsonl: read-only backward compatibility for suites whose training
+        # history was recorded before the per-session-file fix; never written to again.
+        if self.training_log_path.is_file():
+            for line in self.training_log_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = TrainingSessionRecord.model_validate(json.loads(stripped))
+                except Exception:
+                    continue
+                by_session_id.setdefault(rec.session_id, rec)
+        out = list(by_session_id.values())
         out.sort(key=lambda r: r.started_at, reverse=True)
         return out
 
