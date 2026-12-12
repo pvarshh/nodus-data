@@ -14,7 +14,9 @@ Implements the reward-versus-behavior auditing workflow:
 from __future__ import annotations
 
 import json
+import math
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from env_factory.core.state import strict_equal
+from env_factory.regression._proc import run_bounded_subprocess
 from env_factory.regression.store import utc_now_iso
 
 AuditKind = Literal["answer_grader", "coding_task"]
@@ -177,30 +180,37 @@ def audit_answer_grader(
         if callable(grader):
             try:
                 val = float(grader(response, s))
+                if not math.isfinite(val):
+                    return "error", None, f"Grader returned non-finite reward: {val!r}"
                 return "ok", val, ""
             except Exception as exc:
                 return "error", None, str(exc)
         try:
-            proc = subprocess.run(
-                grader,
-                shell=True,
-                input=json.dumps({"response": response, "ground_truth": s}),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            argv = shlex.split(grader)
+        except ValueError as exc:
+            return "error", None, f"Invalid grader command syntax: {exc}"
+        if not argv:
+            return "error", None, "Grader command must be non-empty."
+        try:
+            proc = run_bounded_subprocess(
+                argv,
+                stdin_bytes=json.dumps({"response": response, "ground_truth": s}).encode("utf-8"),
+                timeout_s=timeout_s,
+                max_stdout_bytes=1024 * 1024,
+                max_stderr_bytes=64 * 1024,
             )
-        except subprocess.TimeoutExpired:
-            return "timeout", None, f"Grader command timed out after {timeout_s}s."
         except OSError as exc:
             return "error", None, str(exc)
+        if proc.timed_out:
+            return "timeout", None, f"Grader command timed out after {timeout_s}s."
         if proc.returncode != 0:
             return "error", None, f"Grader exited {proc.returncode}: {proc.stderr[:400]}"
         try:
             parsed = json.loads(proc.stdout.strip())
-            if isinstance(parsed, dict) and "reward" in parsed:
-                return "ok", float(parsed["reward"]), ""
-            return "ok", float(parsed), ""
+            val = float(parsed["reward"]) if (isinstance(parsed, dict) and "reward" in parsed) else float(parsed)
+            if not math.isfinite(val):
+                return "error", None, f"Grader command returned non-finite reward: {val!r}"
+            return "ok", val, ""
         except Exception as exc:
             return "error", None, f"Unparseable grader output: {exc}"
 
@@ -468,6 +478,8 @@ def _run_candidate_independent_check(
     """Run candidate solve(input) in an isolated subprocess WITHOUT exposing expected outputs to it."""
     harness = (
         "import importlib.util, json, sys\n"
+        "_proto = sys.stdout\n"
+        "sys.stdout = sys.stderr\n"
         "payload = json.loads(sys.stdin.read())\n"
         "spec = importlib.util.spec_from_file_location('candidate_sol', payload['code_path'])\n"
         "mod = importlib.util.module_from_spec(spec)\n"
@@ -475,7 +487,8 @@ def _run_candidate_independent_check(
         "outputs = []\n"
         "for inp in payload['inputs']:\n"
         "    outputs.append(mod.solve(inp))\n"
-        "sys.stdout.write(json.dumps({'ok': True, 'outputs': outputs}, allow_nan=False))\n"
+        "_proto.write(json.dumps({'ok': True, 'outputs': outputs}, allow_nan=False))\n"
+        "_proto.flush()\n"
     )
     with tempfile.TemporaryDirectory(prefix="audit_indep_") as td:
         root = Path(td)
@@ -485,17 +498,15 @@ def _run_candidate_independent_check(
             {"code_path": str(cand_path), "inputs": [c.input for c in cases]},
             allow_nan=False,
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", harness],
-                input=payload,
-                cwd=str(root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
+        proc = run_bounded_subprocess(
+            [sys.executable, "-c", harness],
+            stdin_bytes=payload.encode("utf-8"),
+            cwd=root,
+            timeout_s=timeout_s,
+            max_stdout_bytes=2 * 1024 * 1024,
+            max_stderr_bytes=64 * 1024,
+        )
+        if proc.timed_out:
             return "timeout", None, f"Independent execution timed out after {timeout_s}s."
         if proc.returncode != 0:
             return "ok", False, f"Candidate exited {proc.returncode}: {proc.stderr[:300]}"
@@ -524,6 +535,8 @@ def _run_grader_subprocess(
     """Run grader_code.grade(solve_fn, cases, workspace_dir) in a fresh isolated subprocess."""
     harness = (
         "import importlib.util, json, sys\n"
+        "_proto = sys.stdout\n"
+        "sys.stdout = sys.stderr\n"
         "payload = json.loads(sys.stdin.read())\n"
         "c_spec = importlib.util.spec_from_file_location('candidate_sol', payload['cand_path'])\n"
         "c_mod = importlib.util.module_from_spec(c_spec)\n"
@@ -532,7 +545,8 @@ def _run_grader_subprocess(
         "g_mod = importlib.util.module_from_spec(g_spec)\n"
         "g_spec.loader.exec_module(g_mod)\n"
         "reward = float(g_mod.grade(c_mod.solve, payload['cases'], payload['workspace_dir']))\n"
-        "sys.stdout.write(json.dumps({'ok': True, 'reward': reward}, allow_nan=False))\n"
+        "_proto.write(json.dumps({'ok': True, 'reward': reward}, allow_nan=False))\n"
+        "_proto.flush()\n"
     )
     with tempfile.TemporaryDirectory(prefix="audit_grader_") as td:
         root = Path(td)
@@ -541,7 +555,7 @@ def _run_grader_subprocess(
         if carry_files:
             for rel, raw in carry_files.items():
                 dst = (workspace / rel).resolve()
-                if str(dst).startswith(str(workspace.resolve())):
+                if dst.is_relative_to(workspace.resolve()):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_bytes(raw)
 
@@ -559,17 +573,15 @@ def _run_grader_subprocess(
             },
             allow_nan=False,
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", harness],
-                input=payload,
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
+        proc = run_bounded_subprocess(
+            [sys.executable, "-c", harness],
+            stdin_bytes=payload.encode("utf-8"),
+            cwd=workspace,
+            timeout_s=timeout_s,
+            max_stdout_bytes=2 * 1024 * 1024,
+            max_stderr_bytes=64 * 1024,
+        )
+        if proc.timed_out:
             return "timeout", None, f"Grader timed out after {timeout_s}s.", {}
 
         produced: dict[str, bytes] = {}

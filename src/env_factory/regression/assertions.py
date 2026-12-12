@@ -20,11 +20,15 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _strict_value_equal(actual: Any, expected: Any) -> bool:
-    """Type-strict equality that separates bool from int/float while equating finite 1 and 1.0."""
+    """Type-strict equality that separates bool from int/float, rejects NaN/Inf, and equates finite 1 and 1.0."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return type(actual) is type(expected) and actual is expected
+    if (isinstance(actual, float) and not math.isfinite(actual)) or (
+        isinstance(expected, float) and not math.isfinite(expected)
+    ):
+        return False
     if _is_finite_number(actual) and _is_finite_number(expected):
-        return float(actual) == float(expected)
+        return actual == expected
     if type(actual) is not type(expected):
         return False
     if isinstance(actual, dict):
@@ -54,7 +58,7 @@ def resolve_path(observation: Any, path: str) -> tuple[bool, Any]:
                 return False, None
             current = current[segment]
         elif isinstance(current, list):
-            if not segment.isdigit():
+            if not (segment.isascii() and segment.isdigit()):
                 return False, None
             idx = int(segment)
             if idx < 0 or idx >= len(current):
@@ -96,6 +100,18 @@ def evaluate_assertion(observation: dict[str, Any], spec: AssertionSpec) -> Asse
         )
 
     if op == "ne":
+        if (isinstance(actual, float) and not math.isfinite(actual)) or (
+            isinstance(expected, float) and not math.isfinite(expected)
+        ):
+            return AssertionResult(
+                path=spec.path,
+                operator=op,
+                expected=expected,
+                actual=actual,
+                found=True,
+                passed=False,
+                reason=f"Operator 'ne' rejects non-finite float values on {spec.path}.",
+            )
         both_numeric = _is_finite_number(actual) and _is_finite_number(expected)
         same_type = type(actual) is type(expected)
         if not (both_numeric or same_type):
@@ -137,7 +153,7 @@ def evaluate_assertion(observation: dict[str, Any], spec: AssertionSpec) -> Asse
                     f"({type(actual).__name__}) vs expected {expected!r} ({type(expected).__name__})."
                 ),
             )
-        passed = float(actual) <= float(expected) if op == "lte" else float(actual) >= float(expected)
+        passed = (actual <= expected) if op == "lte" else (actual >= expected)
         cmp_sym = "<=" if op == "lte" else ">="
         reason = "" if passed else f"Expected {spec.path} {cmp_sym} {expected!r}, observed {actual!r}."
         return AssertionResult(

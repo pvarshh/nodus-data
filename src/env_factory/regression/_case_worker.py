@@ -26,6 +26,15 @@ def _load_adapter_module(adapter_path: Path) -> Any:
 
 
 def main() -> int:
+    proto_out = sys.stdout
+    # Redirect adapter/library print() calls to stderr so protocol JSON on stdout is never corrupted.
+    sys.stdout = sys.stderr
+
+    def _emit(obj: dict[str, Any]) -> int:
+        proto_out.write(json.dumps(obj, allow_nan=False))
+        proto_out.flush()
+        return 0
+
     try:
         raw_payload = sys.stdin.read()
         payload = json.loads(raw_payload)
@@ -33,9 +42,7 @@ def main() -> int:
         case_meta = payload["case"]
         inputs = payload["inputs"]
     except Exception as exc:
-        out = {"ok": False, "phase": "bootstrap", "error": f"Worker bootstrap failed: {exc}"}
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit({"ok": False, "phase": "bootstrap", "error": f"Worker bootstrap failed: {exc}"})
 
     try:
         adapter = _load_adapter_module(adapter_path)
@@ -45,8 +52,7 @@ def main() -> int:
             "phase": "import",
             "error": f"Failed importing adapter.py:\n{traceback.format_exc()}",
         }
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit(out)
 
     for fn_name in ("setup", "exercise", "collect", "cleanup"):
         if not callable(getattr(adapter, fn_name, None)):
@@ -91,8 +97,7 @@ def main() -> int:
         if cleanup_error:
             err_msg += f"\nAdditionally failed in cleanup():\n{cleanup_error}"
         out = {"ok": False, "phase": phase, "error": err_msg}
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit(out)
 
     if cleanup_error is not None:
         out = {
@@ -100,8 +105,7 @@ def main() -> int:
             "phase": "cleanup",
             "error": f"Adapter error in cleanup():\n{cleanup_error}",
         }
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit(out)
 
     if not isinstance(observation, dict):
         out = {
@@ -109,8 +113,7 @@ def main() -> int:
             "phase": "collect",
             "error": f"collect(context) must return a JSON dict, got {type(observation).__name__}.",
         }
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit(out)
 
     try:
         encoded = json.dumps({"ok": True, "observation": observation}, allow_nan=False)
@@ -120,10 +123,10 @@ def main() -> int:
             "phase": "serialize",
             "error": f"collect(context) returned non-JSON or non-finite values: {exc}",
         }
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        return 0
+        return _emit(out)
 
-    sys.stdout.write(encoded)
+    proto_out.write(encoded)
+    proto_out.flush()
     return 0
 
 

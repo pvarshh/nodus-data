@@ -24,7 +24,6 @@ from env_factory.regression import (
     build_demo_coding_task_spec,
     build_demo_cpu_comparison_manifest,
     check_suite,
-    create_regression_app,
     demo_buggy_math_answer_grader,
     demo_fixed_math_answer_grader,
     generate_from_command,
@@ -314,6 +313,7 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
 
         if rcmd == "serve":
             import uvicorn
+            from env_factory.regression.server import create_regression_app
 
             app = create_regression_app(args.workspace, default_suite_dir=args.suite)
             uvicorn.run(app, host=args.host, port=args.port)

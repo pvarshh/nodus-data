@@ -10,6 +10,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +28,7 @@ from env_factory.regression.models import (
     RunRecord,
     SuiteConfig,
     TrainingSessionRecord,
+    validate_safe_id,
 )
 
 
@@ -74,6 +76,19 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_META_THREAD_LOCKS_GUARD = threading.Lock()
+_META_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_lock(key: str) -> threading.Lock:
+    with _META_THREAD_LOCKS_GUARD:
+        lock = _META_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _META_THREAD_LOCKS[key] = lock
+        return lock
 
 
 class RegressionStore:
@@ -183,6 +198,23 @@ class RegressionStore:
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
+    @contextlib.contextmanager
+    def _acquire_meta_lock(self) -> Iterator[None]:
+        """Serialize read-modify-write updates to approvals.json, reviews.jsonl, and suite.json."""
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = (self.evidence_dir / ".regression-meta.lock").resolve()
+        tlock = _get_thread_lock(str(lock_file))
+        with tlock:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     def load_suite(self) -> SuiteConfig:
         if not self.suite_path.is_file():
             raise SuiteStoreError(f"Missing suite manifest: {self.suite_path}")
@@ -256,7 +288,7 @@ class RegressionStore:
         dec = all_decisions.get(case.id)
         if dec is None:
             return "unapproved", None
-        if dec.case_sha256 != case.content_hash():
+        if dec.case_id != case.id or dec.case_sha256 != case.content_hash():
             return "stale", dec
         if dec.decision == "approve":
             return "approved", dec
@@ -272,41 +304,42 @@ class RegressionStore:
         note: str = "",
     ) -> ReviewDecision:
         """Record an approve/reject decision bound to the case's exact current SHA-256."""
-        suite = self.load_suite()
-        case = suite.get_case(case_id)
-        if case is None:
-            raise KeyError(f"Unknown case_id {case_id!r} in suite {suite.suite_id!r}.")
-        actual_hash = case.content_hash()
-        if expected_sha256 is not None and expected_sha256.strip().lower() != actual_hash:
-            raise ValueError(
-                f"Stale or mismatched sha256 for case {case_id!r}: expected {actual_hash}, "
-                f"got {expected_sha256!r}. Re-read the case before approving."
+        with self._acquire_meta_lock():
+            suite = self.load_suite()
+            case = suite.get_case(case_id)
+            if case is None:
+                raise KeyError(f"Unknown case_id {case_id!r} in suite {suite.suite_id!r}.")
+            actual_hash = case.content_hash()
+            if expected_sha256 is not None and expected_sha256.strip().lower() != actual_hash:
+                raise ValueError(
+                    f"Stale or mismatched sha256 for case {case_id!r}: expected {actual_hash}, "
+                    f"got {expected_sha256!r}. Re-read the case before approving."
+                )
+            review = ReviewDecision(
+                case_id=case.id,
+                case_sha256=actual_hash,
+                decision=decision,
+                reviewer=reviewer.strip() or "reviewer",
+                timestamp=utc_now_iso(),
+                note=note.strip(),
             )
-        review = ReviewDecision(
-            case_id=case.id,
-            case_sha256=actual_hash,
-            decision=decision,
-            reviewer=reviewer.strip() or "reviewer",
-            timestamp=utc_now_iso(),
-            note=note.strip(),
-        )
 
-        # Persist to local evidence review log first.
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        with self.reviews_log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(review.model_dump(mode="json"), sort_keys=True) + "\n")
-            fh.flush()
+            # Persist to local evidence review log first.
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            with self.reviews_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(review.model_dump(mode="json"), sort_keys=True) + "\n")
+                fh.flush()
 
-        # Also update git-committable approvals.json if suite dir is writable.
-        try:
-            approvals = self._load_approvals_file()
-            new_map = dict(approvals.decisions)
-            new_map[case.id] = review
-            self._save_approvals_file(ApprovalsFile(decisions=new_map))
-        except OSError:
-            pass
+            # Also update git-committable approvals.json if suite dir is writable.
+            try:
+                approvals = self._load_approvals_file()
+                new_map = dict(approvals.decisions)
+                new_map[case.id] = review
+                self._save_approvals_file(ApprovalsFile(decisions=new_map))
+            except OSError:
+                pass
 
-        return review
+            return review
 
     def upsert_cases(
         self,
@@ -321,40 +354,44 @@ class RegressionStore:
         - When allow_overwrite=False (e.g. model/command proposals): colliding IDs are remapped
           to fresh unique IDs and never overwrite existing cases.
         """
-        suite = self.load_suite()
-        existing_by_id = {c.id: c for c in suite.cases}
-        ordered_ids = [c.id for c in suite.cases]
-        added: list[str] = []
-        updated: list[str] = []
+        with self._acquire_meta_lock():
+            suite = self.load_suite()
+            existing_by_id = {c.id: c for c in suite.cases}
+            ordered_ids = [c.id for c in suite.cases]
+            added: list[str] = []
+            updated: list[str] = []
 
-        for case in cases:
-            cid = case.id
-            if cid in existing_by_id:
-                if allow_overwrite:
-                    existing_by_id[cid] = case
-                    updated.append(cid)
+            for case in cases:
+                cid = case.id
+                if cid in existing_by_id:
+                    if allow_overwrite:
+                        existing_by_id[cid] = case
+                        updated.append(cid)
+                    else:
+                        suffix = 2
+                        while True:
+                            tag = f"-{suffix}"
+                            new_id = f"{cid[: 128 - len(tag)]}{tag}"
+                            if new_id not in existing_by_id:
+                                break
+                            suffix += 1
+                        validate_safe_id(new_id, "case_id")
+                        remapped = case.model_copy(update={"id": new_id})
+                        existing_by_id[new_id] = remapped
+                        ordered_ids.append(new_id)
+                        added.append(new_id)
                 else:
-                    suffix = 2
-                    new_id = f"{cid}-{suffix}"
-                    while new_id in existing_by_id:
-                        suffix += 1
-                        new_id = f"{cid}-{suffix}"
-                    remapped = case.model_copy(update={"id": new_id})
-                    existing_by_id[new_id] = remapped
-                    ordered_ids.append(new_id)
-                    added.append(new_id)
-            else:
-                existing_by_id[cid] = case
-                ordered_ids.append(cid)
-                added.append(cid)
+                    existing_by_id[cid] = case
+                    ordered_ids.append(cid)
+                    added.append(cid)
 
-        new_suite = suite.model_copy(update={"cases": tuple(existing_by_id[cid] for cid in ordered_ids)})
-        self.save_suite(new_suite)
-        return {
-            "added": added,
-            "updated": updated,
-            "total_cases": len(new_suite.cases),
-        }
+            new_suite = suite.model_copy(update={"cases": tuple(existing_by_id[cid] for cid in ordered_ids)})
+            self.save_suite(new_suite)
+            return {
+                "added": added,
+                "updated": updated,
+                "total_cases": len(new_suite.cases),
+            }
 
     def save_run(self, run: RunRecord) -> Path:
         try:
@@ -367,7 +404,11 @@ class RegressionStore:
             raise SuiteStoreError(f"Failed saving run {run.run_id}: {exc}") from exc
 
     def load_run(self, run_id: str) -> RunRecord:
-        path = self.runs_dir / f"{run_id}.json"
+        safe_run_id = validate_safe_id(run_id, "run_id")
+        runs_root = self.runs_dir.resolve()
+        path = (runs_root / f"{safe_run_id}.json").resolve()
+        if path.parent != runs_root:
+            raise ValueError(f"Invalid run_id {run_id!r}: escapes runs directory.")
         if not path.is_file():
             raise KeyError(f"Run {run_id!r} not found under {self.runs_dir}.")
         return RunRecord.model_validate(json.loads(path.read_text(encoding="utf-8")))

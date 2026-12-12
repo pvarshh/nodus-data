@@ -1,5 +1,10 @@
 """Reviewed deterministic regression suites, grader audits, paired stack comparisons, and local workspace."""
 
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from env_factory.regression.adapters import build_starter_cases, init_suite
 from env_factory.regression.assertions import evaluate_all_assertions, evaluate_assertion, resolve_path
 from env_factory.regression.engine import (
@@ -43,7 +48,6 @@ from env_factory.regression.models import (
     SuiteConfig,
     TrainingSessionRecord,
 )
-from env_factory.regression.server import create_regression_app
 from env_factory.regression.stack_compare import (
     LocalReleaseReview,
     OutputCaseError,
@@ -118,3 +122,24 @@ __all__ = [
     "run_training_gate",
     "suggest_cases_for_suite",
 ]
+
+if TYPE_CHECKING:
+    from env_factory.regression.server import create_regression_app
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "create_regression_app": ("env_factory.regression.server", "create_regression_app"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

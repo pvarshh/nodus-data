@@ -24,6 +24,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from env_factory.core.state import canonical_hash
+from env_factory.regression._proc import run_bounded_subprocess
 from env_factory.regression.store import utc_now_iso
 
 ComparisonStatus = Literal[
@@ -197,25 +198,32 @@ def _run_workload_trial(
     inputs_file: Path,
     timeout_s: float,
 ) -> TrialMeasurement:
-    argv = shlex.split(command)
-    env = dict(os.environ)
-    env["STACK_INPUTS_PATH"] = str(inputs_file)
     try:
-        proc = subprocess.run(
-            argv,
-            input=inputs_file.read_text(encoding="utf-8"),
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+        argv = shlex.split(command)
+    except ValueError as exc:
         return TrialMeasurement(
             trial_index=trial_index,
             stack=stack,
             ok=False,
-            error=f"Workload timed out after {timeout_s:.1f}s.",
+            error=f"Invalid workload command syntax: {exc}",
+        )
+    if not argv:
+        return TrialMeasurement(
+            trial_index=trial_index,
+            stack=stack,
+            ok=False,
+            error="Workload command must be non-empty.",
+        )
+    env = dict(os.environ)
+    env["STACK_INPUTS_PATH"] = str(inputs_file)
+    try:
+        proc = run_bounded_subprocess(
+            argv,
+            stdin_bytes=inputs_file.read_bytes(),
+            env=env,
+            timeout_s=timeout_s,
+            max_stdout_bytes=4 * 1024 * 1024,
+            max_stderr_bytes=64 * 1024,
         )
     except OSError as exc:
         return TrialMeasurement(
@@ -223,6 +231,14 @@ def _run_workload_trial(
             stack=stack,
             ok=False,
             error=f"Failed starting workload command: {exc}",
+        )
+
+    if proc.timed_out:
+        return TrialMeasurement(
+            trial_index=trial_index,
+            stack=stack,
+            ok=False,
+            error=f"Workload timed out after {timeout_s:.1f}s.",
         )
 
     if proc.returncode != 0:
@@ -252,13 +268,27 @@ def _run_workload_trial(
         )
 
     try:
-        samples = int(data["samples"])
-        elapsed_ms = float(data["elapsed_ms"])
-        memory_mb = float(data.get("memory_mb", 0.0))
-        failures = int(data.get("failures", 0))
+        raw_samples = data["samples"]
+        raw_elapsed = data["elapsed_ms"]
+        raw_memory = data.get("memory_mb", 0.0)
+        raw_failures = data.get("failures", 0)
+        if any(isinstance(v, bool) for v in (raw_samples, raw_elapsed, raw_memory, raw_failures)):
+            raise ValueError("Boolean values are not valid numeric measurements.")
+        samples = int(raw_samples)
+        elapsed_ms = float(raw_elapsed)
+        memory_mb = float(raw_memory)
+        failures = int(raw_failures)
         outputs = data.get("outputs", {})
-        if samples <= 0 or elapsed_ms <= 0.0 or not math.isfinite(elapsed_ms) or not isinstance(outputs, dict):
-            raise ValueError("Invalid samples, elapsed_ms, or outputs fields.")
+        if (
+            samples <= 0
+            or elapsed_ms <= 0.0
+            or not math.isfinite(elapsed_ms)
+            or not math.isfinite(memory_mb)
+            or memory_mb < 0.0
+            or failures < 0
+            or not isinstance(outputs, dict)
+        ):
+            raise ValueError("Invalid samples, elapsed_ms, memory_mb, failures, or outputs fields.")
     except Exception as exc:
         return TrialMeasurement(
             trial_index=trial_index,
