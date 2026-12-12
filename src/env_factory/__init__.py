@@ -38,6 +38,17 @@ from env_factory.core import (
     WorldInstance,
     WorldSpec,
 )
+from env_factory.compiler import (
+    CompilationCertificate,
+    CompilationError,
+    CompilationReport,
+    CompilerConfig,
+    EnvCompiler,
+    ExploitProbeResult,
+    StageReport,
+    compile_environment,
+    render_compilation_report_markdown,
+)
 from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin
 from env_factory.quality_gate import (
     CalibratedBaselinePolicy,
@@ -90,6 +101,7 @@ from env_factory.verifier import (
     ActionTraceCheck,
     CompositeVerifier,
     DeterministicCheck,
+    FailClosedVerifier,
     NoUnintendedMutationCheck,
     PolicyAssertion,
     StateDiffCheck,
@@ -185,6 +197,16 @@ __all__ = [
     "DeliverablePipelineConfig",
     "DeliverableScorecard",
     "DeterministicCheck",
+    "render_compilation_report_markdown",
+    "compile_environment",
+    "StageReport",
+    "FailClosedVerifier",
+    "ExploitProbeResult",
+    "EnvCompiler",
+    "CompilerConfig",
+    "CompilationReport",
+    "CompilationError",
+    "CompilationCertificate",
     "DifficultyCalibration",
     "DifficultyTier",
     "EnvBackend",

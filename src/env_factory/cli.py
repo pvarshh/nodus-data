@@ -421,6 +421,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
     )
 
+    p_comp = sub.add_parser(
+        "compile",
+        help="Run the 5-stage RL Environment Compiler (Compile -> Verify -> Red-Team -> Certify -> Emit).",
+    )
+    p_comp.add_argument("domain", default="ledger_ops", nargs="?")
+    p_comp.add_argument(
+        "--plugin-module",
+        default=None,
+        help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
+    )
+    p_comp.add_argument("--difficulties", default=None, help="Optional comma-separated difficulty ints, e.g. '1,2,3'.")
+    p_comp.add_argument("--seeds", default="101,202,303", help="Comma-separated seed ints (default: 101,202,303).")
+    p_comp.add_argument("--output-dir", default=None, help="Optional directory to write certificate and fail-closed artifacts.")
+    p_comp.add_argument("--emit-openenv", action="store_true", help="Emit OpenEnv manifest when --output-dir is set.")
+    p_comp.add_argument("--emit-harbor", action="store_true", help="Emit Harbor bundle when --output-dir is set.")
+    p_comp.add_argument("--emit-grpo", action="store_true", help="Emit GRPO groups JSONL when --output-dir is set.")
+    p_comp.add_argument("--emit-jsonl", action="store_true", help="Emit tasks JSONL when --output-dir is set.")
+    p_comp.add_argument("--markdown", action="store_true", help="Print Markdown compilation certificate instead of JSON.")
+
     p_gate = sub.add_parser("gate", help="Run full QualityGate admission pipeline on a plugin.")
     p_gate.add_argument("domain", default="ledger_ops", nargs="?")
     p_gate.add_argument("--difficulty", type=int, default=3)
@@ -557,6 +576,48 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(scorecard.model_dump(mode="json"), indent=2, sort_keys=True))
         return 0
+
+    if args.cmd == "compile":
+        from env_factory.compiler import (
+            CompilationError,
+            CompilerConfig,
+            compile_environment,
+            render_compilation_report_markdown,
+        )
+
+        try:
+            seeds_tuple = tuple(int(x.strip()) for x in str(args.seeds).split(",") if x.strip())
+            diffs_tuple = (
+                tuple(int(x.strip()) for x in str(args.difficulties).split(",") if x.strip())
+                if args.difficulties
+                else None
+            )
+            cfg = CompilerConfig(seeds=seeds_tuple, difficulties=diffs_tuple)
+            any_emit_flag = bool(args.emit_openenv or args.emit_harbor or args.emit_grpo or args.emit_jsonl)
+            emit_openenv = args.emit_openenv if any_emit_flag else True
+            emit_harbor = args.emit_harbor if any_emit_flag else True
+            emit_grpo = args.emit_grpo if any_emit_flag else True
+            emit_jsonl = args.emit_jsonl if any_emit_flag else True
+            try:
+                report = compile_environment(
+                    plugin,
+                    config=cfg,
+                    output_dir=args.output_dir,
+                    emit_openenv=emit_openenv,
+                    emit_harbor=emit_harbor,
+                    emit_grpo=emit_grpo,
+                    emit_jsonl=emit_jsonl,
+                )
+            except CompilationError as exc:
+                report = exc.report
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 2
+        if args.markdown:
+            print(render_compilation_report_markdown(report))
+        else:
+            print(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+        return 0 if report.certified else 2
 
     if args.cmd == "smoke":
         try:
