@@ -156,6 +156,7 @@ world_size = int(os.environ["WORLD_SIZE"])
 env_url = os.environ["ENV_URL"]
 out_dir = os.environ["OUT_DIR"]
 
+torch.set_num_threads(1)
 dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
 torch.manual_seed(12345)
 
@@ -338,6 +339,7 @@ with open(os.path.join(out_dir, f"rank_{rank}.json"), "w", encoding="utf-8") as 
         fh,
     )
 
+dist.barrier()
 dist.destroy_process_group()
 '''
 
