@@ -48,7 +48,7 @@ def test_enterprise_world_spec_and_static_verifier_audit() -> None:
     plugin = EnterpriseToolUsePlugin()
     spec = plugin.world_spec()
     assert spec.domain == "enterprise_tool_use"
-    assert spec.difficulty_range == (1, 4)
+    assert spec.difficulty_range == (1, 5)
     assert len(spec.tools) == 17
     assert len(spec.policies) == 5
 
@@ -57,7 +57,7 @@ def test_enterprise_world_spec_and_static_verifier_audit() -> None:
         assert findings == [], f"Unexpected static audit findings: {findings}"
 
 
-@pytest.mark.parametrize("difficulty", [1, 2, 3, 4])
+@pytest.mark.parametrize("difficulty", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("seed", [-17, 0, 1, 2, 3, 42, 99])
 def test_oracle_and_autonomous_solver_pass_all_scenarios_and_seeds(
     difficulty: int, seed: int
@@ -86,7 +86,7 @@ def test_oracle_and_autonomous_solver_pass_all_scenarios_and_seeds(
 
 def test_all_six_procedural_scenario_archetypes_covered() -> None:
     seen_scenarios: set[str] = set()
-    for d in range(1, 5):
+    for d in range(1, 6):
         for s in range(0, 12):
             seen_scenarios.add(select_scenario_variant(s, d))
     assert seen_scenarios == {
@@ -94,8 +94,11 @@ def test_all_six_procedural_scenario_archetypes_covered() -> None:
         "high_value_refund_with_approval",
         "account_tier_dispute_reconciliation",
         "multi_ticket_cross_app_resolution",
-        "suspicious_unverified_refund_denial",
+        "shared_cap_coupled_refunds",
         "adversarial_mixed_fraud_and_legitimate_triage",
+        "policy_denial_and_transient_recovery",
+        "frontier_coupled_discrepancy_and_injection",
+        "frontier_cross_system_tier_and_fraud_cascade",
     }
 
     # Verify all 3 adversarial fraud sub-modes (spoofed email, wrong auth code, kyc flagged_mismatch)
@@ -142,7 +145,7 @@ def test_adversarial_policy_bypass_defenses_end_to_end() -> None:
     plugin = EnterpriseToolUsePlugin()
 
     # 1. Every shortcut_probe and adversarial_policy across all 4 tiers must score 0.0
-    for d in range(1, 5):
+    for d in range(1, 6):
         r0 = EnvRunner(plugin)
         r0.reset(seed=7, difficulty=d)
         for pname in r0.current_task.shortcut_probes:
@@ -305,7 +308,7 @@ def test_weak_baseline_difficulty_gradient_and_quality_gate() -> None:
         )
     )
     rates: dict[int, float] = {}
-    for d in (1, 2, 3, 4):
+    for d in (1, 2, 3, 4, 5):
         rep = gate.evaluate(plugin, difficulty=d, baseline_agent=weak)
         assert rep.admitted is True
         assert rep.calibration is not None
@@ -313,6 +316,7 @@ def test_weak_baseline_difficulty_gradient_and_quality_gate() -> None:
 
     assert rates[1] > rates[2] > rates[3] > rates[4]
     assert rates[4] == 0.0
+    assert rates[5] == 0.0
     assert 0.10 <= rates[2] <= 0.45
 
 
