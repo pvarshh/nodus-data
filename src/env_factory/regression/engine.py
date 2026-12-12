@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import shutil
@@ -15,6 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from env_factory.regression._proc import run_bounded_subprocess
 from env_factory.regression.adapters import build_starter_cases
 from env_factory.regression.assertions import evaluate_all_assertions
 from env_factory.regression.models import (
@@ -95,43 +97,16 @@ def _run_case_subprocess(
         "title": case.title,
         "requirement_id": case.requirement_id,
     }
-    worker_payload = json.dumps(
-        {
-            "adapter_path": str(frozen_adapter_path),
-            "case": sanitized_case,
-            "inputs": case.input,
-        },
-        allow_nan=False,
-    )
-
-    env = dict(os.environ)
-    if extra_pythonpath:
-        prev = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{extra_pythonpath}{os.pathsep}{prev}" if prev else extra_pythonpath
-
-    t0 = time.perf_counter()
-    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.Popen(
-            [python_exe, "-m", "env_factory.regression._case_worker"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
+        worker_payload = json.dumps(
+            {
+                "adapter_path": str(frozen_adapter_path),
+                "case": sanitized_case,
+                "inputs": case.input,
+            },
+            allow_nan=False,
         )
-        stdout, stderr = proc.communicate(input=worker_payload, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            _kill_process_group(proc)
-            try:
-                _, stderr_tail = proc.communicate(timeout=2.0)
-            except Exception:
-                stderr_tail = ""
-        else:
-            stderr_tail = ""
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    except (TypeError, ValueError) as exc:
         return CaseRunResult(
             case_id=case.id,
             title=case.title,
@@ -139,11 +114,27 @@ def _run_case_subprocess(
             case_sha256=case_sha,
             approval_status=approval_status,
             status="inconclusive",
-            duration_ms=round(elapsed_ms, 2),
+            duration_ms=0.0,
             observation=None,
             assertions=(),
-            error=f"Case timed out after {timeout_s:.1f}s.",
-            stderr=(stderr_tail or "")[-4000:],
+            error=f"Case input is not valid finite JSON: {exc}",
+            stderr="",
+        )
+
+    env = dict(os.environ)
+    if extra_pythonpath:
+        prev = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{extra_pythonpath}{os.pathsep}{prev}" if prev else extra_pythonpath
+
+    t0 = time.perf_counter()
+    try:
+        res_proc = run_bounded_subprocess(
+            [python_exe, "-m", "env_factory.regression._case_worker"],
+            stdin_bytes=worker_payload.encode("utf-8"),
+            timeout_s=timeout_s,
+            env=env,
+            max_stdout_bytes=4 * 1024 * 1024,
+            max_stderr_bytes=64 * 1024,
         )
     except OSError as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -162,9 +153,9 @@ def _run_case_subprocess(
         )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    stderr_capped = (stderr or "")[-4000:]
+    stderr_capped = res_proc.stderr[-4000:]
 
-    if proc.returncode != 0:
+    if res_proc.timed_out:
         return CaseRunResult(
             case_id=case.id,
             title=case.title,
@@ -175,9 +166,41 @@ def _run_case_subprocess(
             duration_ms=round(elapsed_ms, 2),
             observation=None,
             assertions=(),
-            error=f"Adapter worker exited abnormally (rc={proc.returncode}).",
+            error=f"Case timed out after {timeout_s:.1f}s.",
             stderr=stderr_capped,
         )
+
+    if res_proc.returncode != 0:
+        return CaseRunResult(
+            case_id=case.id,
+            title=case.title,
+            requirement_id=case.requirement_id,
+            case_sha256=case_sha,
+            approval_status=approval_status,
+            status="inconclusive",
+            duration_ms=round(elapsed_ms, 2),
+            observation=None,
+            assertions=(),
+            error=f"Adapter worker exited abnormally (rc={res_proc.returncode}).",
+            stderr=stderr_capped,
+        )
+
+    if res_proc.stdout_truncated:
+        return CaseRunResult(
+            case_id=case.id,
+            title=case.title,
+            requirement_id=case.requirement_id,
+            case_sha256=case_sha,
+            approval_status=approval_status,
+            status="inconclusive",
+            duration_ms=round(elapsed_ms, 2),
+            observation=None,
+            assertions=(),
+            error="Adapter worker observation exceeded 4 MiB output limit.",
+            stderr=stderr_capped,
+        )
+
+    stdout = res_proc.stdout
 
     try:
         worker_out = json.loads(stdout)
@@ -267,7 +290,7 @@ def check_suite(
       4   - Bad configuration, missing interpreter, suite locked by another run, or storage error.
       130 - Interrupted by KeyboardInterrupt (partial evidence kept as inconclusive).
     """
-    if timeout_s <= 0 or timeout_s > MAX_CASE_TIMEOUT_S:
+    if not math.isfinite(timeout_s) or timeout_s <= 0 or timeout_s > MAX_CASE_TIMEOUT_S:
         raise SuiteStoreError(f"timeout_s must be in (0, {MAX_CASE_TIMEOUT_S}], got {timeout_s}")
 
     store = RegressionStore(suite_dir, evidence_dir=evidence_dir)
@@ -453,6 +476,8 @@ def generate_from_command(
       - Bounded by timeout (default 120s) and 1 MiB stdout limit.
       - Proposals get fresh IDs, cannot overwrite existing cases, and are NEVER auto-approved.
     """
+    if not math.isfinite(timeout_s) or timeout_s <= 0 or timeout_s > MAX_CASE_TIMEOUT_S:
+        raise SuiteStoreError(f"timeout_s must be in (0, {MAX_CASE_TIMEOUT_S}], got {timeout_s}")
     store = RegressionStore(suite_dir, evidence_dir=evidence_dir)
     suite = store.load_suite()
     adapter_source = store.read_adapter_source()
@@ -474,29 +499,28 @@ def generate_from_command(
         raise SuiteStoreError("Proposal command must be non-empty.")
 
     try:
-        proc = subprocess.run(
+        proc = run_bounded_subprocess(
             argv,
-            input=json.dumps(prompt_payload).encode("utf-8"),
-            capture_output=True,
-            timeout=timeout_s,
-            check=False,
+            stdin_bytes=json.dumps(prompt_payload).encode("utf-8"),
+            timeout_s=timeout_s,
+            max_stdout_bytes=PROPOSAL_MAX_STDOUT_BYTES,
+            max_stderr_bytes=64 * 1024,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise SuiteStoreError(f"Proposal command timed out after {timeout_s:.1f}s.") from exc
     except OSError as exc:
         raise SuiteStoreError(f"Failed starting proposal command: {exc}") from exc
 
+    if proc.timed_out:
+        raise SuiteStoreError(f"Proposal command timed out after {timeout_s:.1f}s.")
+
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace")[:1000]
+        err = proc.stderr[:1000]
         raise SuiteStoreError(f"Proposal command exited {proc.returncode}: {err}")
 
-    if len(proc.stdout) > PROPOSAL_MAX_STDOUT_BYTES:
-        raise SuiteStoreError(
-            f"Proposal command output exceeded 1 MiB limit ({len(proc.stdout)} bytes)."
-        )
+    if proc.stdout_truncated:
+        raise SuiteStoreError("Proposal command output exceeded 1 MiB limit.")
 
     try:
-        parsed = json.loads(proc.stdout.decode("utf-8"))
+        parsed = json.loads(proc.stdout)
     except Exception as exc:
         raise SuiteStoreError(f"Proposal command did not return valid JSON: {exc}") from exc
 
@@ -550,8 +574,11 @@ def run_training_gate(
     if block_on_failure and failing_version:
         cmd_rc = gate_run.exit_code
     else:
-        proc = subprocess.run(train_command, check=False)
-        cmd_rc = proc.returncode
+        try:
+            proc = subprocess.run(train_command, check=False)
+            cmd_rc = proc.returncode
+        except OSError as exc:
+            raise SuiteStoreError(f"Failed launching training command {train_command[0]!r}: {exc}") from exc
 
     duration_s = max(0.0, time.perf_counter() - t0)
     gpu_hours = (duration_s / 3600.0) * max(0, int(gpu_count))
@@ -568,7 +595,7 @@ def run_training_gate(
         gate_run_id=gate_run.run_id,
         gate_outcome=gate_run.outcome,
         gate_exit_code=gate_run.exit_code,
-        trained_on_failing_version=failing_version,
+        trained_on_failing_version=(failing_version and not block_on_failure),
         command=tuple(train_command),
         command_exit_code=cmd_rc,
     )

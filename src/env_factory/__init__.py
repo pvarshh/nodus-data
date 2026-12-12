@@ -73,7 +73,6 @@ from env_factory.regression import (
     build_demo_coding_task_spec,
     build_demo_cpu_comparison_manifest,
     check_suite,
-    create_regression_app,
     demo_buggy_math_answer_grader,
     demo_fixed_math_answer_grader,
     evaluate_all_assertions,
@@ -111,6 +110,7 @@ if TYPE_CHECKING:
         create_openenv_environment_factory,
         export_harbor_bundle,
     )
+    from env_factory.regression.server import create_regression_app
 
 _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
     "GRPOBatchExporter": ("env_factory.adapters.trainers", "GRPOBatchExporter"),
@@ -127,6 +127,7 @@ _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
         "env_factory.adapters.openenv_adapter",
         "create_openenv_environment_factory",
     ),
+    "create_regression_app": ("env_factory.regression.server", "create_regression_app"),
     "export_harbor_bundle": ("env_factory.adapters.harbor_export", "export_harbor_bundle"),
 }
 

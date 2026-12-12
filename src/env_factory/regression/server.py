@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -68,7 +69,7 @@ class ImportCasesRequest(BaseModel):
 
 class RunGraderAuditRequest(BaseModel):
     mode: Literal["answer_buggy", "answer_fixed", "coding_buggy", "coding_fixed", "coding_custom"] = "answer_buggy"
-    ground_truth: str = "42"
+    ground_truth: str = Field(default="42", min_length=1)
     answer_format: Literal["boxed", "answer_line", "gsm8k", "plain"] = "boxed"
     coding_spec: dict[str, Any] | None = None
 
@@ -151,6 +152,14 @@ def _render_shell_html(active_tab: str, title: str, body_html: str, script_js: s
 {body_html}
 </main>
 <script>
+function esc(v) {{
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}}
 {script_js}
 </script>
 </body>
@@ -168,6 +177,7 @@ def create_regression_app(
     suites_root = ws_root / "suites"
     audits_root = ws_root / "grader_audits"
     comparisons_root = ws_root / "comparisons"
+    comparison_lock = threading.Lock()
     suites_root.mkdir(parents=True, exist_ok=True)
     audits_root.mkdir(parents=True, exist_ok=True)
     comparisons_root.mkdir(parents=True, exist_ok=True)
@@ -297,6 +307,8 @@ def create_regression_app(
     @app.post("/api/suites/{suite_id}/generate")
     def suite_import_cases(suite_id: str, req: ImportCasesRequest) -> dict[str, Any]:
         store = _get_store(suite_id)
+        if not req.cases:
+            raise HTTPException(status_code=400, detail="cases list must be non-empty.")
         try:
             cases = [RegressionCase.model_validate(c) for c in req.cases]
             return store.upsert_cases(cases, allow_overwrite=True)
@@ -315,7 +327,7 @@ def create_regression_app(
                 note=req.note,
             )
             return review.model_dump(mode="json")
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, SuiteStoreError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/suites/{suite_id}/check")
@@ -345,6 +357,8 @@ def create_regression_app(
         store = _get_store(suite_id)
         try:
             return store.load_run(run_id).model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -353,6 +367,8 @@ def create_regression_app(
         store = _get_store(suite_id)
         try:
             return store.compare_runs(base_run_id, head_run_id).model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -439,22 +455,28 @@ def create_regression_app(
 
     @app.post("/api/comparisons/{comparison_id}/review")
     def review_comparison(comparison_id: str, req: ComparisonReviewRequest) -> dict[str, Any]:
-        safe_id = validate_safe_id(comparison_id, "comparison_id")
-        path = comparisons_root / f"{safe_id}.json"
-        if not path.is_file():
-            raise HTTPException(status_code=404, detail=f"Comparison {comparison_id!r} not found.")
-        report = StackComparisonReport.model_validate(json.loads(path.read_text(encoding="utf-8")))
-        review = LocalReleaseReview(
-            reviewer=req.reviewer.strip() or "local-reviewer",
-            decision=req.decision,
-            note=req.note.strip(),
-            timestamp=utc_now_iso(),
-        )
-        new_status = "locally_approved" if req.decision == "approve" else "locally_rejected"
-        updated = report.model_copy(update={"review": review, "status": new_status})
-        payload = updated.model_dump(mode="json")
-        _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        return payload
+        try:
+            safe_id = validate_safe_id(comparison_id, "comparison_id")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with comparison_lock:
+            path = (comparisons_root / f"{safe_id}.json").resolve()
+            if path.parent != comparisons_root.resolve():
+                raise HTTPException(status_code=400, detail="Invalid comparison_id path.")
+            if not path.is_file():
+                raise HTTPException(status_code=404, detail=f"Comparison {comparison_id!r} not found.")
+            report = StackComparisonReport.model_validate(json.loads(path.read_text(encoding="utf-8")))
+            review = LocalReleaseReview(
+                reviewer=req.reviewer.strip() or "local-reviewer",
+                decision=req.decision,
+                note=req.note.strip(),
+                timestamp=utc_now_iso(),
+            )
+            new_status = "locally_approved" if req.decision == "approve" else "locally_rejected"
+            updated = report.model_copy(update={"review": review, "status": new_status})
+            payload = updated.model_dump(mode="json")
+            _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            return payload
 
     # ---- HTML Workspace Pages ----
 
@@ -513,29 +535,29 @@ def create_regression_app(
           });
           const d = await r.json();
           const box = document.getElementById('runOutput'); box.style.display = 'block';
-          box.innerHTML = '<h2>Latest Run: ' + d.run_id + ' (exit ' + d.exit_code + ' / ' + d.outcome + ')</h2><pre>' + JSON.stringify(d, null, 2) + '</pre>';
+          box.innerHTML = '<h2>Latest Run: ' + esc(d.run_id) + ' (exit ' + esc(d.exit_code) + ' / ' + esc(d.outcome) + ')</h2><pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
         }
         async function loadSuggestions() {
           if (!currentSuiteId) return;
           const r = await fetch('/api/suites/' + currentSuiteId + '/suggest?top_n=8');
           const d = await r.json();
           const box = document.getElementById('suggestOutput'); box.style.display = 'block';
-          box.innerHTML = '<h2>Top Suggested Reward-Hacking Patterns (' + d.pattern_catalog_size + ' catalog)</h2><pre>' + JSON.stringify(d.cases, null, 2) + '</pre>';
+          box.innerHTML = '<h2>Top Suggested Reward-Hacking Patterns (' + esc(d.pattern_catalog_size) + ' catalog)</h2><pre>' + esc(JSON.stringify(d.cases, null, 2)) + '</pre>';
         }
         async function loadReport() {
           if (!currentSuiteId) return;
           const r = await fetch('/api/suites/' + currentSuiteId + '/report'); const d = await r.json();
           let rows = d.cases.map(c => {
             const cls = c.approval_status === 'approved' ? 'b-pass' : (c.approval_status === 'rejected' ? 'b-fail' : 'b-warn');
-            return '<tr><td><code>' + c.id + '</code><div class="muted">' + c.title + '</div></td>' +
-              '<td><span class="badge ' + cls + '">' + c.approval_status + '</span></td>' +
-              '<td><code>' + c.sha256.slice(0,12) + '</code></td>' +
-              '<td><pre>' + JSON.stringify(c.assertions) + '</pre></td>' +
-              '<td><button class="pass" onclick="reviewCase(\'' + c.id + '\',\'' + c.sha256 + '\',\'approve\')">Approve</button> ' +
-              '<button class="danger" onclick="reviewCase(\'' + c.id + '\',\'' + c.sha256 + '\',\'reject\')">Reject</button></td></tr>';
+            return '<tr><td><code>' + esc(c.id) + '</code><div class="muted">' + esc(c.title) + '</div></td>' +
+              '<td><span class="badge ' + cls + '">' + esc(c.approval_status) + '</span></td>' +
+              '<td><code>' + esc(c.sha256.slice(0,12)) + '</code></td>' +
+              '<td><pre>' + esc(JSON.stringify(c.assertions)) + '</pre></td>' +
+              '<td><button class="pass" onclick="reviewCase(\'' + esc(c.id) + '\',\'' + esc(c.sha256) + '\',\'approve\')">Approve</button> ' +
+              '<button class="danger" onclick="reviewCase(\'' + esc(c.id) + '\',\'' + esc(c.sha256) + '\',\'reject\')">Reject</button></td></tr>';
           }).join('');
           document.getElementById('suiteDetails').innerHTML =
-            '<h2>' + d.title + '</h2><p class="muted">Adapter SHA-256: <code>' + d.adapter_sha256.slice(0,16) + '</code></p>' +
+            '<h2>' + esc(d.title) + '</h2><p class="muted">Adapter SHA-256: <code>' + esc(d.adapter_sha256.slice(0,16)) + '</code></p>' +
             '<table><thead><tr><th>Case</th><th>Approval</th><th>Hash</th><th>Assertions</th><th>Review</th></tr></thead><tbody>' + rows + '</tbody></table>';
         }
         loadSuites();
@@ -564,7 +586,7 @@ def create_regression_app(
         async function loadStatus() {
           if (!sid) return;
           const r = await fetch('/api/suites/' + sid + '/status'); const d = await r.json();
-          document.getElementById('statusBox').innerHTML = '<h2>' + d.title + '</h2><pre>' + JSON.stringify(d, null, 2) + '</pre>';
+          document.getElementById('statusBox').innerHTML = '<h2>' + esc(d.title) + '</h2><pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
         }
         init();
         """
@@ -592,7 +614,7 @@ def create_regression_app(
             body: JSON.stringify({mode: mode})
           });
           const d = await r.json();
-          document.getElementById('auditBox').innerHTML = '<h2>' + d.title + ' — Verdict: ' + d.verdict + '</h2><pre>' + JSON.stringify(d, null, 2) + '</pre>';
+          document.getElementById('auditBox').innerHTML = '<h2>' + esc(d.title) + ' — Verdict: ' + esc(d.verdict) + '</h2><pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
         }
         """
         return _render_shell_html("graders", "Graders", body, js)
@@ -617,7 +639,7 @@ def create_regression_app(
             body: JSON.stringify({mode: mode})
           });
           const d = await r.json();
-          document.getElementById('cmpBox').innerHTML = '<h2>' + d.title + ' — Status: ' + d.status + '</h2><pre>' + JSON.stringify(d, null, 2) + '</pre>';
+          document.getElementById('cmpBox').innerHTML = '<h2>' + esc(d.title) + ' — Status: ' + esc(d.status) + '</h2><pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
         }
         """
         return _render_shell_html("comparisons", "Stack comparisons", body, js)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlparse
 import re
 from pathlib import Path
 from typing import Any
@@ -130,9 +131,13 @@ def exercise(context: dict[str, Any], inputs: dict[str, Any]) -> None:
         headers={{"Content-Type": "application/json", "Accept": "application/json"}},
         method="POST",
     )
+    max_bytes = 4 * 1024 * 1024
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
         context["status_code"] = resp.status
-        raw = resp.read().decode("utf-8")
+        raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"HTTP grader response exceeded {{max_bytes}} byte limit.")
+        raw = raw_bytes.decode("utf-8")
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError(f"HTTP grader must return a JSON object, got {{type(parsed).__name__}}")
@@ -282,6 +287,7 @@ def _render_harbor_adapter(task_dir: Path, runtime: str = "auto") -> str:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -382,6 +388,8 @@ def _run_local_isolated(mode: str, work_root: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Missing Harbor tests/test.sh at {{test_sh}}")
 
     verify_env = dict(agent_env)
+    if os.environ.get("PYTHONPATH"):
+        verify_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     verify_env["HARBOR_FINAL_STATE"] = str(final_state)
     verify_env["HARBOR_REWARD_DIR"] = str(reward_dir)
     oracle_trace = HARBOR_TASK_DIR / "solution" / "oracle_trace.json"
@@ -413,7 +421,7 @@ def _run_container(engine: str, mode: str, work_root: Path) -> dict[str, Any]:
     if not dockerfile.is_file():
         return _run_local_isolated(mode, work_root)
 
-    tag = f"env-factory-harbor-{{abs(hash(str(HARBOR_TASK_DIR))) % 1000000}}"
+    tag = f"env-factory-harbor-{{hashlib.sha256(str(HARBOR_TASK_DIR).encode()).hexdigest()[:12]}}"
     build = subprocess.run(
         [engine, "build", "-q", "-t", tag, str(HARBOR_TASK_DIR / "environment")],
         capture_output=True,
@@ -751,6 +759,11 @@ def init_suite(
     elif target_kind == "http":
         if not http_url:
             raise SuiteStoreError("--http requires a target URL.")
+        parsed_url = urlparse(http_url)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise SuiteStoreError(
+                f"Invalid --http URL {http_url!r}: must be an http:// or https:// URL with a host."
+            )
         req_id = "primary-requirement"
         req_desc = requirement or f"HTTP grader at {http_url} enforces reward contract."
         resolved_title = title or f"HTTP Grader Suite ({resolved_suite_id})"
