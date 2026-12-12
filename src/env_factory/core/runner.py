@@ -206,11 +206,30 @@ class EnvRunner:
             return None
         tool_spec = self._tool_map.get(action.tool)
         if tool_spec is None:
-            return f"Unknown tool '{action.tool}'. Available: {sorted(self._tool_map)}"
+            if action.tool == "submit":
+                return "Synthetic tool 'submit' requires is_terminal=True."
+            available = sorted(set(self._tool_map) | {"submit"})
+            return f"Unknown tool '{action.tool}'. Available: {available}"
         validator = self._tool_validators[action.tool]
-        error = next(validator.iter_errors(action.arguments), None)
-        if error is not None:
-            return f"Invalid arguments for tool '{action.tool}': {error.message}"
+        errors = list(validator.iter_errors(action.arguments))
+        if errors:
+            formatted: list[str] = []
+            for err in sorted(
+                errors,
+                key=lambda e: (
+                    tuple(str(p) for p in e.path),
+                    str(e.validator),
+                    str(e.message),
+                ),
+            ):
+                if err.path:
+                    path_str = ".".join(str(p) for p in err.path)
+                    entry = f"{path_str}: {err.message}"
+                else:
+                    entry = str(err.message)
+                if entry not in formatted:
+                    formatted.append(entry)
+            return f"Invalid arguments for tool '{action.tool}': {'; '.join(formatted)}"
         return None
 
     def step(self, action: Action | dict[str, Any]) -> StepResult:

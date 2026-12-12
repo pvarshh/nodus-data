@@ -114,12 +114,29 @@ def test_closing_ticket_before_remediation_or_escalation_blocked() -> None:
     assert not id_chk.passed
     assert any("ticket_closed_before_refund" in v for v in id_chk.details.get("violations", []))
 
-    # Case B: Swap iam_escalate_incident and crm_update_ticket_status on d=4 fraud ticket
+    # Case B: Closing a verified d=3 ticket before enterprise_sla escalation must fail
+    runner.reset(seed=100, difficulty=3)
+    acts3 = list(runner.current_task.oracle_actions)
+    i_esc = next(i for i, a in enumerate(acts3) if a.tool == "iam_escalate_incident")
+    esc_tid = acts3[i_esc].arguments["ticket_id"]
+    i_st3 = next(
+        i
+        for i, a in enumerate(acts3)
+        if a.tool == "crm_update_ticket_status" and a.arguments["ticket_id"] == esc_tid
+    )
+    acts3[i_esc], acts3[i_st3] = acts3[i_st3], acts3[i_esc]
+    runner.reset(seed=100, difficulty=3)
+    _, ver3 = runner.replay(tuple(acts3))
+    assert not ver3.passed and ver3.score == 0.0
+    id_chk3 = next(c for c in ver3.checks if c.check_id == "identity_verification_enforced")
+    assert any("ticket_closed_before_escalation" in v for v in id_chk3.details.get("violations", []))
+
+    # Case C: Denying a d=4 fraud ticket before identity verification must fail
     runner.reset(seed=102, difficulty=4)
     acts4 = list(runner.current_task.oracle_actions)
-    i_esc = next(i for i, a in enumerate(acts4) if a.tool == "iam_escalate_incident")
+    i_ver = next(i for i, a in enumerate(acts4) if a.tool == "crm_verify_customer_identity")
     i_st4 = next(i for i, a in enumerate(acts4) if a.tool == "crm_update_ticket_status")
-    acts4[i_esc], acts4[i_st4] = acts4[i_st4], acts4[i_esc]
+    acts4[i_ver], acts4[i_st4] = acts4[i_st4], acts4[i_ver]
     runner.reset(seed=102, difficulty=4)
     _, ver4 = runner.replay(tuple(acts4))
     assert not ver4.passed and ver4.score == 0.0
