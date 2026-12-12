@@ -147,6 +147,89 @@ def _read_json_object_from_shared_memory(
     return _SharedJsonObservations(space, shared_memory, n)
 
 
+class JsonTextSpace(spaces.Text):
+    """spaces.Text subclass with live shared-memory reads for Gymnasium AsyncVectorEnv.
+
+    Gymnasium's built-in read_from_shared_memory(spaces.Text) snapshots an immutable tuple
+    once during AsyncVectorEnv.__init__(), causing stale zero-filled strings on reset()/step().
+    Registering a live Sequence[str] view fixes AsyncVectorEnv(shared_memory=True).
+    """
+
+
+@create_shared_memory.register(JsonTextSpace)
+def _create_json_text_shared_memory(
+    space: JsonTextSpace,
+    n: int = 1,
+    ctx: ModuleType = mp,
+) -> Any:
+    return ctx.Array("B", n * (4 + space.max_length))
+
+
+@write_to_shared_memory.register(JsonTextSpace)
+def _write_json_text_to_shared_memory(
+    space: JsonTextSpace,
+    index: int,
+    values: str,
+    shared_memory: Any,
+) -> None:
+    encoded = values.encode("utf-8")
+    if len(encoded) > space.max_length:
+        raise ValueError(
+            f"Encoded text observation ({len(encoded)} bytes) exceeds "
+            f"JsonTextSpace.max_length={space.max_length}."
+        )
+    slot_size = 4 + space.max_length
+    offset = index * slot_size
+    buf = np.frombuffer(shared_memory.get_obj(), dtype=np.uint8)
+    buf[offset : offset + 4] = np.frombuffer(struct.pack(">I", len(encoded)), dtype=np.uint8)
+    buf[offset + 4 : offset + 4 + len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+
+
+class _SharedTextObservations(Sequence[str]):
+    """Live UTF-8 view over JsonTextSpace shared memory for Gymnasium AsyncVectorEnv."""
+
+    def __init__(self, space: JsonTextSpace, shared_memory: Any, n: int) -> None:
+        self._space = space
+        self._shared_memory = shared_memory
+        self._n = n
+
+    def _read_one(self, index: int) -> str:
+        slot_size = 4 + self._space.max_length
+        buf = np.frombuffer(self._shared_memory.get_obj(), dtype=np.uint8)
+        offset = index * slot_size
+        length = struct.unpack(">I", buf[offset : offset + 4].tobytes())[0]
+        if length == 0:
+            return ""
+        return buf[offset + 4 : offset + 4 + length].tobytes().decode("utf-8")
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return tuple(self._read_one(i) for i in range(*index.indices(self._n)))
+        if index < 0:
+            index += self._n
+        if index < 0 or index >= self._n:
+            raise IndexError("SharedTextObservations index out of range")
+        return self._read_one(index)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> tuple[str, ...]:
+        return tuple(self._read_one(i) for i in range(self._n))
+
+    def __repr__(self) -> str:
+        return repr(tuple(self._read_one(i) for i in range(self._n)))
+
+
+@read_from_shared_memory.register(JsonTextSpace)
+def _read_json_text_from_shared_memory(
+    space: JsonTextSpace,
+    shared_memory: Any,
+    n: int = 1,
+) -> Sequence[str]:
+    return _SharedTextObservations(space, shared_memory, n)
+
+
 class ToolActionSpace(spaces.Space[dict[str, Any]]):
     """Gymnasium Space representing structured tool-call actions for a WorldSpec."""
 
@@ -248,7 +331,7 @@ class GymnasiumEnvAdapter(gym.Env):
             raise ValueError("max_obs_bytes must be an int >= 64")
         if obs_mode == "text":
             self.action_space: spaces.Space[Any] = spaces.Text(max_length=16384, charset=string.printable)
-            self.observation_space: spaces.Space[Any] = spaces.Text(max_length=max_obs_bytes, charset=string.printable)
+            self.observation_space: spaces.Space[Any] = JsonTextSpace(max_length=max_obs_bytes, charset=string.printable)
         else:
             self.action_space = ToolActionSpace(self._runner.world_spec.tools)
             self.observation_space = JsonObjectSpace(max_bytes=max_obs_bytes)

@@ -683,6 +683,7 @@ class _SessionSlot:
     episode_id: str | None = None
     has_reset: bool = False
     pinned: bool = False
+    externally_owned: bool = False
     generation: int = 0
 
 
@@ -987,7 +988,12 @@ def create_openenv_app(
                 return True
         return False
 
-    def _get_or_create_slot(sid: str, *, pinned: bool = False) -> tuple[_SessionSlot, bool]:
+    def _get_or_create_slot(
+        sid: str,
+        *,
+        pinned: bool = False,
+        externally_owned: bool = False,
+    ) -> tuple[_SessionSlot, bool]:
         now = time.monotonic()
         with registry_lock:
             _prune_expired_locked(now)
@@ -1001,7 +1007,13 @@ def create_openenv_app(
                     raise _SessionCapacityError(len(sessions), max_sessions)
             runner = EnvRunner(plugin)
             bridge = MCPToolBridge(runner)
-            slot = _SessionSlot(runner=runner, bridge=bridge, last_accessed=now, pinned=pinned)
+            slot = _SessionSlot(
+                runner=runner,
+                bridge=bridge,
+                last_accessed=now,
+                pinned=pinned,
+                externally_owned=externally_owned,
+            )
             sessions[sid] = slot
             return slot, True
 
@@ -1236,6 +1248,7 @@ def create_openenv_app(
         ws_session_id: str | None = None,
         ws_slot: _SessionSlot | None = None,
         http_session_id: str | None = None,
+        bound_session_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, int]:
         """Handle one MCP JSON-RPC 2.0 request/notification.
 
@@ -1250,6 +1263,19 @@ def create_openenv_app(
         )
 
         if is_notification and method.startswith("notifications/"):
+            if ws_slot is None and http_session_id is not None:
+                if not isinstance(http_session_id, str) or not http_session_id.strip():
+                    return _jsonrpc_error(-32602, "Invalid Mcp-Session-Id header", request_id=req_id), None, 400
+                if _lookup_slot_optional(http_session_id) is None:
+                    return (
+                        _jsonrpc_error(
+                            -32001,
+                            f"Unknown or expired MCP session: {http_session_id}",
+                            request_id=req_id,
+                        ),
+                        None,
+                        404,
+                    )
             return None, None, 202
 
         if method == "ping":
@@ -1265,6 +1291,24 @@ def create_openenv_app(
             if ws_slot is None:
                 if http_session_id is not None and _lookup_slot_optional(http_session_id) is not None:
                     issued_sid = http_session_id
+                elif bound_session_id is not None:
+                    try:
+                        _get_or_create_slot(bound_session_id, externally_owned=True)
+                    except _SessionCapacityError as exc:
+                        return (
+                            _jsonrpc_error(
+                                -32000,
+                                str(exc),
+                                request_id=req_id,
+                                data={
+                                    "active_sessions": exc.active_sessions,
+                                    "max_sessions": exc.max_sessions,
+                                },
+                            ),
+                            None,
+                            503,
+                        )
+                    issued_sid = bound_session_id
                 else:
                     sid = uuid.uuid4().hex
                     try:
@@ -1406,21 +1450,22 @@ def create_openenv_app(
                 )
             active_sid = requested_sid
             ephemeral = False
-        elif http_session_id is not None:
-            if not isinstance(http_session_id, str) or not http_session_id.strip():
+        elif http_session_id is not None or bound_session_id is not None:
+            resolved_http_sid = http_session_id if http_session_id is not None else bound_session_id
+            if not isinstance(resolved_http_sid, str) or not resolved_http_sid.strip():
                 return _jsonrpc_error(-32602, "Invalid Mcp-Session-Id header", request_id=req_id), None, 400
-            active_slot = _lookup_slot_optional(http_session_id)
+            active_slot = _lookup_slot_optional(resolved_http_sid)
             if active_slot is None:
                 return (
                     _jsonrpc_error(
                         -32001,
-                        f"Unknown or expired MCP session: {http_session_id}",
+                        f"Unknown or expired MCP session: {resolved_http_sid}",
                         request_id=req_id,
                     ),
                     None,
                     404,
                 )
-            active_sid = http_session_id
+            active_sid = resolved_http_sid
             ephemeral = False
         else:
             active_slot = None
@@ -1514,7 +1559,7 @@ def create_openenv_app(
                     detail=f"difficulty={difficulty} out of WorldSpec range [{min_difficulty}, {max_difficulty}]",
                 )
             try:
-                slot, created = _get_or_create_slot(sid)
+                slot, created = _get_or_create_slot(sid, externally_owned=True)
             except _SessionCapacityError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             try:
@@ -1614,14 +1659,23 @@ def create_openenv_app(
                     status_code=409,
                     detail=f"Cannot close active WebSocket-managed session '{sid}'.",
                 )
-            sessions.pop(sid, None)
+            # Externally owned sessions (pre-created via /reset, /sessions, or ?session_id=
+            # binding) survive MCP client disconnect so eval harnesses can call /verify or
+            # reconnect across tool calls; destroy them explicitly via DELETE /sessions/{id}.
+            if not slot.externally_owned:
+                sessions.pop(sid, None)
         return Response(status_code=204)
 
     @app.post("/mcp", tags=["MCP"])
     async def post_mcp(
         request_raw: Request,
         mcp_session_id: str | None = Header(default=None, alias="Mcp-Session-Id"),
+        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+        session_id: str | None = Query(default=None),
     ) -> Response:
+        bound_sid: str | None = None
+        if x_session_id is not None or session_id is not None:
+            bound_sid = _resolve_session_id(x_session_id, session_id)
         try:
             body = await request_raw.body()
             request_dict = json.loads(body, parse_constant=_reject_nonfinite_json)
@@ -1639,6 +1693,7 @@ def create_openenv_app(
             _handle_jsonrpc_mcp,
             rpc_req,
             http_session_id=mcp_session_id,
+            bound_session_id=bound_sid,
         )
         headers: dict[str, str] = {}
         if issued_sid is not None:
@@ -1887,7 +1942,7 @@ def create_openenv_app(
     def create_session() -> dict[str, str]:
         sid = uuid.uuid4().hex
         try:
-            _get_or_create_slot(sid)
+            _get_or_create_slot(sid, externally_owned=True)
         except _SessionCapacityError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"session_id": sid}

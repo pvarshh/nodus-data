@@ -16,6 +16,42 @@ _TOOL_USES_SNAKE_FIELDS = "input_schema" in getattr(mcp_types.Tool, "model_field
 _RESULT_USES_SNAKE_FIELDS = "is_error" in getattr(mcp_types.CallToolResult, "model_fields", {})
 
 
+def _wrap_mcp_output_schema(tool_output_schema: dict[str, Any]) -> dict[str, Any]:
+    """Wrap a ToolSpec.output_schema (which describes observation.tool_result) into the
+    exact structuredContent envelope schema returned by MCPToolBridge.call_tool()."""
+    return {
+        "type": "object",
+        "properties": {
+            "observation": {
+                "type": "object",
+                "properties": {
+                    "step_index": {"type": "integer"},
+                    "message": {"type": "string"},
+                    "tool_result": {
+                        "anyOf": [copy.deepcopy(tool_output_schema), {"type": "null"}]
+                    },
+                    "visible_state": {"type": "object"},
+                    "available_tools": {"type": "array", "items": {"type": "string"}},
+                    "done": {"type": "boolean"},
+                    "error": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+                "required": [
+                    "step_index",
+                    "message",
+                    "visible_state",
+                    "available_tools",
+                    "done",
+                ],
+            },
+            "reward": {"type": "number"},
+            "terminated": {"type": "boolean"},
+            "truncated": {"type": "boolean"},
+            "verification": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+        },
+        "required": ["observation", "reward", "terminated", "truncated"],
+    }
+
+
 def _make_mcp_tool(
     *,
     name: str,
@@ -85,12 +121,17 @@ class MCPToolBridge:
         existing_names: set[str] = set()
         for spec in self._runner.world_spec.tools:
             existing_names.add(spec.name)
+            wrapped_output_schema = (
+                _wrap_mcp_output_schema(spec.output_schema)
+                if spec.output_schema is not None
+                else None
+            )
             tools.append(
                 _make_mcp_tool(
                     name=spec.name,
                     description=spec.description,
                     input_schema=copy.deepcopy(spec.input_schema),
-                    output_schema=copy.deepcopy(spec.output_schema),
+                    output_schema=wrapped_output_schema,
                 )
             )
         if self._include_submit and "submit" not in existing_names:
@@ -98,7 +139,12 @@ class MCPToolBridge:
                 _make_mcp_tool(
                     name="submit",
                     description="Mark the current task as complete and trigger deterministic verification.",
-                    input_schema={"type": "object", "properties": {}, "required": []},
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": False,
+                    },
                 )
             )
         return mcp_types.ListToolsResult(tools=tools)

@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import types
+import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,6 +110,18 @@ class SandboxConfig(BaseModel):
     container_image: str | None = None
     extra_env: dict[str, str] = Field(default_factory=dict)
     max_ipc_bytes: int = Field(default=32 * 1024 * 1024, ge=4096)
+
+    @field_validator("container_image", mode="before")
+    @classmethod
+    def _validate_container_image(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("container_image must be a non-empty string or None")
+        s = v.strip()
+        if s.startswith("-") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in s):
+            raise ValueError(f"Invalid container_image reference: {v!r}")
+        return s
 
     @field_validator("timeout_s", mode="before")
     @classmethod
@@ -699,7 +712,20 @@ _RESOURCE_EXC_NAMES = frozenset({
 def _reap_and_cleanup(
     proc: subprocess.Popen[bytes] | None,
     sandbox_dir: str | None,
+    container_name: str | None = None,
 ) -> None:
+    if container_name:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            pass
     if proc is not None:
         try:
             if proc.poll() is None:
@@ -738,6 +764,7 @@ class SandboxWorker:
         self._lock = threading.RLock()
         self._closed = False
         self._proc: subprocess.Popen[bytes] | None = None
+        self._container_name: str | None = None
         self._sandbox_dir: str = tempfile.mkdtemp(prefix="env_factory_sbx_")
         os.chmod(self._sandbox_dir, 0o700)
         self._finalizer: weakref.finalize | None = None
@@ -767,12 +794,21 @@ class SandboxWorker:
         if cfg.container_image:
             container_active = True
             worker_sandbox_dir = "/tmp/sbx"
+            container_name = f"env-factory-sbx-{uuid.uuid4().hex[:12]}"
+            self._container_name = container_name
             pkg_parent = str(Path(env_factory.__file__).resolve().parent.parent)
+            extra_env_flags: list[str] = []
+            for k, v in cfg.extra_env.items():
+                if not isinstance(k, str) or not k or "=" in k or "\x00" in k:
+                    raise ValueError(f"Invalid extra_env key: {k!r}")
+                extra_env_flags.extend(["-e", f"{k}={v}"])
             cmd = [
                 "docker",
                 "run",
                 "-i",
                 "--rm",
+                "--init",
+                f"--name={container_name}",
                 "--network=none",
                 "--read-only",
                 "--cap-drop=ALL",
@@ -794,6 +830,7 @@ class SandboxWorker:
                 "PYTHONDONTWRITEBYTECODE=1",
                 "-e",
                 "PYTHONHASHSEED=0",
+                *extra_env_flags,
                 cfg.container_image,
                 "python3",
                 "-c",
@@ -834,7 +871,13 @@ class SandboxWorker:
                 start_new_session=(os.name == "posix"),
                 env=env,
             )
-            self._finalizer = weakref.finalize(self, _reap_and_cleanup, self._proc, self._sandbox_dir)
+            self._finalizer = weakref.finalize(
+                self,
+                _reap_and_cleanup,
+                self._proc,
+                self._sandbox_dir,
+                self._container_name,
+            )
             assert self._proc.stdin is not None and self._proc.stdout is not None
             if hasattr(os, "set_blocking"):
                 os.set_blocking(self._proc.stdin.fileno(), False)
@@ -973,11 +1016,13 @@ class SandboxWorker:
                 return
             self._closed = True
             proc = self._proc
+            container_name = self._container_name
             self._proc = None
+            self._container_name = None
             if self._finalizer is not None:
                 self._finalizer.detach()
                 self._finalizer = None
-            _reap_and_cleanup(proc, self._sandbox_dir)
+            _reap_and_cleanup(proc, self._sandbox_dir, container_name)
 
     def __enter__(self) -> SandboxWorker:
         return self
