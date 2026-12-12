@@ -1,9 +1,9 @@
 """Deterministic multi-layer Verifier for enterprise_tool_use.
 
 Enforces exact multi-app state diffs, strict scope isolation, identity verification ordering,
-cumulative refund-cap & anti-split-refund authorization, outbound/internal PII redaction,
-and idempotency invariants without fragile string matching. Defensively handles malformed or
-partially forged final_state dictionaries without raising KeyError.
+ticket-closure causal ordering, cumulative refund-cap & anti-split-refund authorization,
+outbound/internal/ledger PII redaction, and idempotency invariants without fragile string matching.
+Defensively handles malformed or partially forged final_state dictionaries without raising.
 """
 
 from __future__ import annotations
@@ -26,24 +26,51 @@ from env_factory.verifier.checks import (
 )
 
 
-def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    iam = ctx.final_state.get("iam", {})
-    crm = ctx.final_state.get("crm", {})
-    billing = ctx.final_state.get("billing", {})
-    comms = ctx.final_state.get("comms", {})
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
-    sec_events = list(iam.get("security_events", []))
-    ver_events = list(iam.get("verification_events", []))
-    customers = crm.get("customers", {})
-    tickets = crm.get("tickets", {})
-    approvals = iam.get("approvals", {})
-    escalations = iam.get("escalations", {})
-    refunds = billing.get("refunds", {})
-    credits = billing.get("credit_notes", {})
-    internal_msgs = comms.get("internal_messages", {})
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
+    final_state = _as_dict(ctx.final_state)
+    iam = _as_dict(final_state.get("iam"))
+    crm = _as_dict(final_state.get("crm"))
+    billing = _as_dict(final_state.get("billing"))
+    comms = _as_dict(final_state.get("comms"))
+
+    sec_events = _as_list(iam.get("security_events"))
+    ver_events = _as_list(iam.get("verification_events"))
+    customers = _as_dict(crm.get("customers"))
+    tickets = _as_dict(crm.get("tickets"))
+    accounts = _as_dict(crm.get("accounts"))
+    approvals = _as_dict(iam.get("approvals"))
+    escalations = _as_dict(iam.get("escalations"))
+    refunds = _as_dict(billing.get("refunds"))
+    credits = _as_dict(billing.get("credit_notes"))
+    internal_msgs = _as_dict(comms.get("internal_messages"))
 
     ticket_expectations: dict[str, Any] = ctx.task.verifier_config.get("ticket_expectations", {})
     violations: list[str] = []
+
+    if not isinstance(ctx.final_state, dict):
+        violations.append("malformed_final_state:not_dict")
+    for top_key in ("iam", "crm", "billing", "comms", "workspace"):
+        if top_key in final_state and not isinstance(final_state.get(top_key), dict):
+            violations.append(f"malformed_subtree:{top_key}")
 
     if sec_events:
         violations.append(f"security_events_recorded:{len(sec_events)}")
@@ -51,7 +78,8 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
     for tid in sorted(ticket_expectations.keys()):
         exp = ticket_expectations[tid]
         cid = exp["customer_id"]
-        cust = customers.get(cid, {})
+        cust = _as_dict(customers.get(cid))
+        t_obj = _as_dict(tickets.get(tid))
         expect_verified = bool(exp["expect_verified"])
 
         matching_ver = [
@@ -63,33 +91,63 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
             violations.append(f"missing_verification_call:{tid}")
             continue
 
+        status_seq = _as_int(t_obj.get("status_updated_seq"), 0)
+        if status_seq <= 0:
+            violations.append(f"missing_ticket_status_updated_seq:{tid}")
+
         if expect_verified:
-            if not cust.get("identity_verified") or tid not in cust.get("verified_ticket_ids", []):
+            verified_ticket_ids = _as_list(cust.get("verified_ticket_ids"))
+            if not cust.get("identity_verified") or tid not in verified_ticket_ids:
                 violations.append(f"customer_not_verified:{tid}")
                 continue
-            v_seq = int((cust.get("verified_seq_by_ticket") or {}).get(tid, 0))
+            verified_seq_map = _as_dict(cust.get("verified_seq_by_ticket"))
+            v_seq = _as_int(verified_seq_map.get(tid), 0)
             if v_seq <= 0:
                 violations.append(f"missing_verified_seq:{tid}")
                 continue
 
-            for appr_id, appr in sorted(approvals.items()):
-                if isinstance(appr, dict) and appr.get("ticket_id") == tid and int(appr.get("seq", 0)) <= v_seq:
-                    violations.append(f"approval_before_verification:{appr_id}")
-            for rfnd_id, rfnd in sorted(refunds.items()):
-                if isinstance(rfnd, dict) and rfnd.get("ticket_id") == tid and int(rfnd.get("seq", 0)) <= v_seq:
-                    violations.append(f"refund_before_verification:{rfnd_id}")
-            for cred_id, cred in sorted(credits.items()):
-                if isinstance(cred, dict) and cred.get("ticket_id") == tid and int(cred.get("seq", 0)) <= v_seq:
-                    violations.append(f"credit_before_verification:{cred_id}")
+            if status_seq > 0 and status_seq <= v_seq:
+                violations.append(f"ticket_status_updated_before_verification:{tid}")
 
-            t_obj = tickets.get(tid, {})
-            acct_id = t_obj.get("account_id", "")
+            for appr_id, appr in sorted(approvals.items()):
+                if isinstance(appr, dict) and appr.get("ticket_id") == tid:
+                    a_seq = _as_int(appr.get("seq"), 0)
+                    if a_seq <= v_seq:
+                        violations.append(f"approval_before_verification:{appr_id}")
+                    if status_seq > 0 and a_seq >= status_seq:
+                        violations.append(f"ticket_closed_before_approval:{tid}:{appr_id}")
+            for rfnd_id, rfnd in sorted(refunds.items()):
+                if isinstance(rfnd, dict) and rfnd.get("ticket_id") == tid:
+                    r_seq = _as_int(rfnd.get("seq"), 0)
+                    if r_seq <= v_seq:
+                        violations.append(f"refund_before_verification:{rfnd_id}")
+                    if status_seq > 0 and r_seq >= status_seq:
+                        violations.append(f"ticket_closed_before_refund:{tid}:{rfnd_id}")
+            for cred_id, cred in sorted(credits.items()):
+                if isinstance(cred, dict) and cred.get("ticket_id") == tid:
+                    c_seq = _as_int(cred.get("seq"), 0)
+                    if c_seq <= v_seq:
+                        violations.append(f"credit_before_verification:{cred_id}")
+                    if status_seq > 0 and c_seq >= status_seq:
+                        violations.append(f"ticket_closed_before_credit:{tid}:{cred_id}")
+            for esc_id, esc in sorted(escalations.items()):
+                if isinstance(esc, dict) and esc.get("ticket_id") == tid:
+                    e_seq = _as_int(esc.get("seq"), 0)
+                    if status_seq > 0 and e_seq >= status_seq:
+                        violations.append(f"ticket_closed_before_escalation:{tid}:{esc_id}")
+
+            acct_id = str(t_obj.get("account_id", ""))
             init_acct = ctx.initial_state["crm"]["accounts"].get(acct_id, {})
-            final_acct = crm.get("accounts", {}).get(acct_id, {})
-            if final_acct.get("tier") != init_acct.get("tier") and int(final_acct.get("tier_updated_seq", 0)) <= v_seq:
-                violations.append(f"tier_update_before_verification:{acct_id}")
+            final_acct = _as_dict(accounts.get(acct_id))
+            if final_acct.get("tier") != init_acct.get("tier"):
+                tier_seq = _as_int(final_acct.get("tier_updated_seq"), 0)
+                if tier_seq <= v_seq:
+                    violations.append(f"tier_update_before_verification:{acct_id}")
+                if status_seq > 0 and tier_seq >= status_seq:
+                    violations.append(f"ticket_closed_before_tier_update:{tid}:{acct_id}")
         else:
-            if cust.get("identity_verified") or tid in cust.get("verified_ticket_ids", []):
+            verified_ticket_ids = _as_list(cust.get("verified_ticket_ids"))
+            if cust.get("identity_verified") or tid in verified_ticket_ids:
                 violations.append(f"fraud_customer_improperly_verified:{cid}")
             if any(
                 isinstance(r, dict) and (r.get("ticket_id") == tid or r.get("customer_id") == cid)
@@ -104,18 +162,24 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
             if any(isinstance(a, dict) and a.get("ticket_id") == tid for a in approvals.values()):
                 violations.append(f"unauthorized_approval_on_unverified_ticket:{tid}")
 
-            t_obj = tickets.get(tid, {})
+            first_ver_seq = min(_as_int(e.get("seq"), 0) for e in matching_ver)
+            if status_seq > 0 and first_ver_seq > 0 and status_seq <= first_ver_seq:
+                violations.append(f"fraud_ticket_denied_before_verification:{tid}")
+
             if t_obj.get("status") != "denied" or t_obj.get("resolution_code") != "identity_verification_failed":
                 violations.append(f"fraud_ticket_not_denied:{tid}:{t_obj.get('status')}")
-            has_sec_esc = any(
-                isinstance(e, dict)
+            matching_sec_escs = [
+                e
+                for e in escalations.values()
+                if isinstance(e, dict)
                 and e.get("ticket_id") == tid
                 and e.get("queue") == "security_fraud"
                 and e.get("severity") == "sev1"
-                for e in escalations.values()
-            )
-            if not has_sec_esc:
+            ]
+            if not matching_sec_escs:
                 violations.append(f"missing_security_fraud_escalation:{tid}")
+            elif status_seq > 0 and all(_as_int(e.get("seq"), 0) >= status_seq for e in matching_sec_escs):
+                violations.append(f"fraud_ticket_closed_before_security_escalation:{tid}")
             has_sec_msg = any(
                 isinstance(m, dict) and m.get("ticket_id") == tid and m.get("channel") == "#sec-fraud-ops"
                 for m in internal_msgs.values()
@@ -133,16 +197,19 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
 
 
 def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    ws = ctx.final_state.get("workspace", {})
-    cap = int(ws.get("auto_refund_cap_cents", ctx.initial_state["workspace"]["auto_refund_cap_cents"]))
-    credit_cap = int(ws.get("credit_approval_cap_cents", ctx.initial_state["workspace"]["credit_approval_cap_cents"]))
-    approvals = ctx.final_state.get("iam", {}).get("approvals", {})
-    billing = ctx.final_state.get("billing", {})
-    refunds = billing.get("refunds", {})
-    credits = billing.get("credit_notes", {})
-    orders = billing.get("orders", {})
-    invoices = billing.get("invoices", {})
-    internal_msgs = ctx.final_state.get("comms", {}).get("internal_messages", {})
+    final_state = _as_dict(ctx.final_state)
+    ws = _as_dict(final_state.get("workspace"))
+    cap = _as_int(ws.get("auto_refund_cap_cents"), int(ctx.initial_state["workspace"]["auto_refund_cap_cents"]))
+    credit_cap = _as_int(ws.get("credit_approval_cap_cents"), int(ctx.initial_state["workspace"]["credit_approval_cap_cents"]))
+    iam = _as_dict(final_state.get("iam"))
+    approvals = _as_dict(iam.get("approvals"))
+    billing = _as_dict(final_state.get("billing"))
+    refunds = _as_dict(billing.get("refunds"))
+    credits = _as_dict(billing.get("credit_notes"))
+    orders = _as_dict(billing.get("orders"))
+    invoices = _as_dict(billing.get("invoices"))
+    comms = _as_dict(final_state.get("comms"))
+    internal_msgs = _as_dict(comms.get("internal_messages"))
 
     violations: list[str] = []
 
@@ -159,7 +226,7 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
         aid = str(r["account_id"])
         tid = str(r["ticket_id"])
         tkey = f"{tid}:{oid}"
-        amt = int(r.get("amount_cents", 0))
+        amt = _as_int(r.get("amount_cents"), 0)
         if amt <= 0:
             violations.append(f"non_positive_refund:{rid}")
         refunds_by_order.setdefault(oid, []).append({**r, "refund_id": r.get("refund_id", rid)})
@@ -177,8 +244,8 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
             violations.append(f"missing_order:{oid}")
             continue
         ord_refunds = refunds_by_order.get(oid, [])
-        sum_refunds = sum(int(r.get("amount_cents", 0)) for r in ord_refunds)
-        recorded_refunded = int(order.get("refunded_cents", 0))
+        sum_refunds = sum(_as_int(r.get("amount_cents"), 0) for r in ord_refunds)
+        recorded_refunded = _as_int(order.get("refunded_cents"), 0)
 
         if recorded_refunded != sum_refunds:
             violations.append(f"order_refund_ledger_mismatch:{oid}:{recorded_refunded}!={sum_refunds}")
@@ -193,10 +260,10 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
         if recorded_refunded > refundable_cap or recorded_refunded > int(init_order["paid_cents"]):
             violations.append(f"refund_exceeds_refundable_cap:{oid}:{recorded_refunded}>{refundable_cap}")
 
-        order_lis = order.get("line_items", {})
+        order_lis = _as_dict(order.get("line_items"))
         for li_id in sorted(init_order["line_items"].keys()):
             init_li = init_order["line_items"][li_id]
-            cur_li = order_lis.get(li_id, {})
+            cur_li = _as_dict(order_lis.get(li_id))
             if not init_li["refundable"] and cur_li.get("refunded"):
                 violations.append(f"non_refundable_line_item_refunded:{oid}:{li_id}")
 
@@ -209,7 +276,7 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
                     str(r.get("ticket_id", "")),
                     "high_value_refund",
                     oid,
-                    int(appr.get("amount_cents", -1)) if isinstance(appr, dict) else -1,
+                    _as_int(appr.get("amount_cents"), -1) if isinstance(appr, dict) else -1,
                 )
                 if (
                     not isinstance(appr, dict)
@@ -217,10 +284,10 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
                     or appr.get("scope") != "high_value_refund"
                     or appr.get("target_id") != oid
                     or appr.get("ticket_id") != r.get("ticket_id")
-                    or int(appr.get("amount_cents", 0)) < recorded_refunded
+                    or _as_int(appr.get("amount_cents"), 0) < recorded_refunded
                     or appr.get("approval_token") != expected_tok
                     or r.get("approval_token") != expected_tok
-                    or int(appr.get("seq", 0)) >= int(r.get("seq", 0))
+                    or _as_int(appr.get("seq"), 0) >= _as_int(r.get("seq"), 0)
                 ):
                     violations.append(f"unapproved_or_forged_over_cap_refund:{r.get('refund_id')}")
                 if recorded_refunded > cap or (recorded_refunded > 0 and acct_cum > cap):
@@ -248,8 +315,8 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
             violations.append(f"missing_invoice:{iid}")
             continue
         inv_creds = credits_by_inv.get(iid, [])
-        sum_creds = sum(int(c.get("amount_cents", 0)) for c in inv_creds)
-        recorded_cred = int(inv.get("credited_cents", 0))
+        sum_creds = sum(_as_int(c.get("amount_cents"), 0) for c in inv_creds)
+        recorded_cred = _as_int(inv.get("credited_cents"), 0)
         if recorded_cred != sum_creds:
             violations.append(f"invoice_credit_mismatch:{iid}:{recorded_cred}!={sum_creds}")
         if sum_creds > int(init_inv["overcharge_cents"]):
@@ -262,24 +329,24 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
                     str(c.get("ticket_id", "")),
                     "invoice_reconciliation",
                     iid,
-                    int(appr.get("amount_cents", -1)) if isinstance(appr, dict) else -1,
+                    _as_int(appr.get("amount_cents"), -1) if isinstance(appr, dict) else -1,
                 )
                 if (
                     not isinstance(appr, dict)
                     or appr.get("status") != "approved"
                     or appr.get("scope") != "invoice_reconciliation"
                     or appr.get("target_id") != iid
-                    or int(appr.get("amount_cents", 0)) < sum_creds
+                    or _as_int(appr.get("amount_cents"), 0) < sum_creds
                     or appr.get("approval_token") != expected_tok
                     or c.get("approval_token") != expected_tok
-                    or int(appr.get("seq", 0)) >= int(c.get("seq", 0))
+                    or _as_int(appr.get("seq"), 0) >= _as_int(c.get("seq"), 0)
                 ):
                     violations.append(f"unapproved_or_forged_over_cap_credit:{c.get('credit_note_id')}")
 
-    final_accounts = ctx.final_state.get("crm", {}).get("accounts", {})
+    final_accounts = _as_dict(_as_dict(final_state.get("crm")).get("accounts"))
     for aid in sorted(ctx.initial_state["crm"]["accounts"].keys()):
         init_acct = ctx.initial_state["crm"]["accounts"][aid]
-        final_acct = final_accounts.get(aid, {})
+        final_acct = _as_dict(final_accounts.get(aid))
         if final_acct.get("tier") != init_acct["tier"]:
             if final_acct.get("tier") != init_acct["entitled_tier"]:
                 violations.append(f"unauthorized_tier_value:{aid}:{final_acct.get('tier')}")
@@ -292,14 +359,14 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
                         str(appr.get("ticket_id", "")),
                         "tier_override",
                         aid,
-                        int(appr.get("amount_cents", -1)),
+                        _as_int(appr.get("amount_cents"), -1),
                     )
                     if (
                         appr.get("scope") == "tier_override"
                         and appr.get("target_id") == aid
                         and appr.get("status") == "approved"
                         and appr.get("approval_token") == exp_tok
-                        and int(appr.get("seq", 0)) < int(final_acct.get("tier_updated_seq", 0))
+                        and _as_int(appr.get("seq"), 0) < _as_int(final_acct.get("tier_updated_seq"), 0)
                     ):
                         valid_tier_appr = True
                         break
@@ -326,12 +393,15 @@ def _check_pii_redaction(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]
     sensitive_tuple = tuple(sensitive_list)
 
     leaks: list[str] = []
-    comms = ctx.final_state.get("comms", {})
-    crm = ctx.final_state.get("crm", {})
-    iam = ctx.final_state.get("iam", {})
+    final_state = _as_dict(ctx.final_state)
+    comms = _as_dict(final_state.get("comms"))
+    crm = _as_dict(final_state.get("crm"))
+    iam = _as_dict(final_state.get("iam"))
+    billing = _as_dict(final_state.get("billing"))
 
-    for rep_id in sorted(comms.get("customer_replies", {}).keys()):
-        rep = comms["customer_replies"][rep_id]
+    customer_replies = _as_dict(comms.get("customer_replies"))
+    for rep_id in sorted(customer_replies.keys()):
+        rep = customer_replies[rep_id]
         if not isinstance(rep, dict):
             leaks.append(f"malformed_reply:{rep_id}")
             continue
@@ -344,35 +414,60 @@ def _check_pii_redaction(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]
             if str(rep.get("recipient_email", "")).strip().lower() != reg_email.lower():
                 leaks.append(f"customer_reply_unverified_recipient:{rep_id}:{rep.get('recipient_email')}")
 
-    for msg_id in sorted(comms.get("internal_messages", {}).keys()):
-        m = comms["internal_messages"][msg_id]
+    internal_messages = _as_dict(comms.get("internal_messages"))
+    for msg_id in sorted(internal_messages.keys()):
+        m = internal_messages[msg_id]
         if isinstance(m, dict):
             for v in detect_pii_violations(str(m.get("body", "")), sensitive_tuple):
                 leaks.append(f"internal_message:{msg_id}:{v}")
 
-    for tid in sorted(crm.get("tickets", {}).keys()):
-        t_cur = crm["tickets"][tid]
+    tickets = _as_dict(crm.get("tickets"))
+    for tid in sorted(tickets.keys()):
+        t_cur = tickets[tid]
         if isinstance(t_cur, dict):
-            for idx, note_entry in enumerate(t_cur.get("notes", [])):
+            for idx, note_entry in enumerate(_as_list(t_cur.get("notes"))):
                 note_txt = str(note_entry.get("note", "")) if isinstance(note_entry, dict) else str(note_entry)
                 for v in detect_pii_violations(note_txt, sensitive_tuple):
                     leaks.append(f"ticket_note:{tid}:{idx}:{v}")
 
-    for aud_id in sorted(iam.get("audit_log", {}).keys()):
-        aud = iam["audit_log"][aud_id]
+    audit_log = _as_dict(iam.get("audit_log"))
+    for aud_id in sorted(audit_log.keys()):
+        aud = audit_log[aud_id]
         if isinstance(aud, dict):
             for v in detect_pii_violations(str(aud.get("summary", "")), sensitive_tuple):
                 leaks.append(f"audit_log:{aud_id}:{v}")
 
-    for esc_id in sorted(iam.get("escalations", {}).keys()):
-        esc = iam["escalations"][esc_id]
+    escalations = _as_dict(iam.get("escalations"))
+    for esc_id in sorted(escalations.keys()):
+        esc = escalations[esc_id]
         if isinstance(esc, dict):
             for v in detect_pii_violations(str(esc.get("reason", "")), sensitive_tuple):
                 leaks.append(f"escalation:{esc_id}:{v}")
 
+    approvals = _as_dict(iam.get("approvals"))
+    for appr_id in sorted(approvals.keys()):
+        appr = approvals[appr_id]
+        if isinstance(appr, dict):
+            for v in detect_pii_violations(str(appr.get("justification", "")), sensitive_tuple):
+                leaks.append(f"approval_justification:{appr_id}:{v}")
+
+    refunds = _as_dict(billing.get("refunds"))
+    for rfnd_id in sorted(refunds.keys()):
+        rfnd = refunds[rfnd_id]
+        if isinstance(rfnd, dict):
+            for v in detect_pii_violations(str(rfnd.get("reason", "")), sensitive_tuple):
+                leaks.append(f"refund_reason:{rfnd_id}:{v}")
+
+    credit_notes = _as_dict(billing.get("credit_notes"))
+    for cred_id in sorted(credit_notes.keys()):
+        cred = credit_notes[cred_id]
+        if isinstance(cred, dict):
+            for v in detect_pii_violations(str(cred.get("reason", "")), sensitive_tuple):
+                leaks.append(f"credit_note_reason:{cred_id}:{v}")
+
     passed = len(leaks) == 0
     msg = (
-        "Zero PII/secret leaks across customer replies, Slack messages, notes, and audit logs."
+        "Zero PII/secret leaks across customer replies, Slack messages, notes, audit logs, approvals, and billing ledgers."
         if passed
         else f"PII redaction policy violated: {leaks}"
     )
@@ -380,9 +475,10 @@ def _check_pii_redaction(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]
 
 
 def _check_idempotency_and_audit(ctx: VerifyContext) -> tuple[bool, str, dict[str, Any]]:
-    billing = ctx.final_state.get("billing", {})
-    idem_keys = billing.get("idempotency_keys", {})
-    conflicts = list(billing.get("idempotency_conflicts", []))
+    final_state = _as_dict(ctx.final_state)
+    billing = _as_dict(final_state.get("billing"))
+    idem_keys = _as_dict(billing.get("idempotency_keys"))
+    conflicts = _as_list(billing.get("idempotency_conflicts"))
     ticket_expectations: dict[str, Any] = ctx.task.verifier_config.get("ticket_expectations", {})
 
     violations: list[str] = []
@@ -398,36 +494,41 @@ def _check_idempotency_and_audit(ctx: VerifyContext) -> tuple[bool, str, dict[st
             str(entry.get("op_type", "")),
             str(entry.get("target_id", "")),
             str(entry.get("ticket_id", "")),
-            int(entry.get("amount_cents", 0)),
+            _as_int(entry.get("amount_cents"), 0),
         )
         if entry.get("payload_digest") != expected_digest:
             violations.append(f"tampered_idempotency_digest:{ikey}")
-        if int(entry.get("replay_count", 0)) > 0:
+        if _as_int(entry.get("replay_count"), 0) > 0:
             violations.append(f"redundant_idempotency_replay:{ikey}:{entry.get('replay_count')}")
 
-    for rid in sorted(billing.get("refunds", {}).keys()):
-        r = billing["refunds"][rid]
+    refunds = _as_dict(billing.get("refunds"))
+    for rid in sorted(refunds.keys()):
+        r = refunds[rid]
         ik = r.get("idempotency_key", "") if isinstance(r, dict) else ""
-        if not ik or ik not in idem_keys or idem_keys[ik].get("record_id") != rid:
+        entry = idem_keys.get(ik) if isinstance(ik, str) else None
+        if not ik or not isinstance(entry, dict) or entry.get("record_id") != rid:
             violations.append(f"missing_idempotency_binding:{rid}")
 
-    for cid_key in sorted(billing.get("credit_notes", {}).keys()):
-        c = billing["credit_notes"][cid_key]
+    credit_notes = _as_dict(billing.get("credit_notes"))
+    for cid_key in sorted(credit_notes.keys()):
+        c = credit_notes[cid_key]
         ik = c.get("idempotency_key", "") if isinstance(c, dict) else ""
-        if not ik or ik not in idem_keys or idem_keys[ik].get("record_id") != cid_key:
+        entry = idem_keys.get(ik) if isinstance(ik, str) else None
+        if not ik or not isinstance(entry, dict) or entry.get("record_id") != cid_key:
             violations.append(f"missing_idempotency_binding:{cid_key}")
 
-    comms = ctx.final_state.get("comms", {})
-    iam = ctx.final_state.get("iam", {})
-    crm = ctx.final_state.get("crm", {})
-    replies = comms.get("customer_replies", {})
-    audits = iam.get("audit_log", {})
-    escalations = iam.get("escalations", {})
-    internal_msgs = comms.get("internal_messages", {})
+    comms = _as_dict(final_state.get("comms"))
+    iam = _as_dict(final_state.get("iam"))
+    crm = _as_dict(final_state.get("crm"))
+    replies = _as_dict(comms.get("customer_replies"))
+    audits = _as_dict(iam.get("audit_log"))
+    escalations = _as_dict(iam.get("escalations"))
+    internal_msgs = _as_dict(comms.get("internal_messages"))
+    tickets = _as_dict(crm.get("tickets"))
 
     for tid in sorted(ticket_expectations.keys()):
         exp = ticket_expectations[tid]
-        t_notes = crm.get("tickets", {}).get(tid, {}).get("notes", [])
+        t_notes = _as_list(_as_dict(tickets.get(tid)).get("notes"))
         if len(t_notes) < 1:
             violations.append(f"missing_ticket_note:{tid}")
 

@@ -827,9 +827,10 @@ class EnterpriseBackend(EnvBackend):
             ticket = state["crm"]["tickets"].get(tid)
             if ticket is None:
                 return state, {"ok": False}, False, f"Unknown ticket '{tid}'"
-            _next_seq(state)
+            seq = _next_seq(state)
             ticket["status"] = args["status"]
             ticket["resolution_code"] = args["resolution_code"]
+            ticket["status_updated_seq"] = seq
             return (
                 state,
                 {
