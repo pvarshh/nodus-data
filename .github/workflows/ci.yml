@@ -70,7 +70,7 @@ jobs:
           import textwrap
           from pathlib import Path
 
-          from env_factory import EnterpriseToolUsePlugin, LedgerOpsPlugin, export_harbor_bundle
+          from env_factory import EnterpriseToolUsePlugin, LedgerOpsPlugin, ProdIncidentResponsePlugin, export_harbor_bundle
 
           def run_cmd(cmd, *, cwd=None, check=True):
               print("+", " ".join(str(c) for c in cmd), flush=True)
@@ -117,6 +117,13 @@ jobs:
               )
               assert (enterprise_bundle / "environment" / "Dockerfile").is_file()
               assert (enterprise_bundle / "tests" / "verifier_bundle.pkl").is_file()
+
+              sre_export = root / "prod_incident_export"
+              sre_bundle = export_harbor_bundle(
+                  ProdIncidentResponsePlugin(), sre_export, seed=42, difficulty=5
+              )
+              assert (sre_bundle / "environment" / "Dockerfile").is_file()
+              assert (sre_bundle / "tests" / "verifier_bundle.pkl").is_file()
 
               # 2. Create a brand-new non-ledger domain plugin with arbitrary custom Python
               #    PolicyAssertions + StatePredicateCheck, export it, then DELETE the plugin source!
@@ -260,6 +267,7 @@ jobs:
               for label, bundle in [
                   ("ledger", ledger_bundle),
                   ("enterprise", enterprise_bundle),
+                  ("prod_incident", sre_bundle),
                   ("custom", custom_bundle),
               ]:
                   run_cmd([

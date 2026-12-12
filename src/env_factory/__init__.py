@@ -38,7 +38,7 @@ from env_factory.core import (
     WorldInstance,
     WorldSpec,
 )
-from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin
+from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin, ProdIncidentResponsePlugin
 from env_factory.quality_gate import (
     CalibratedBaselinePolicy,
     DifficultyCalibration,
@@ -202,6 +202,7 @@ __all__ = [
     "PolicyAssertion",
     "PolicySpec",
     "PrimeVerifiersAdapter",
+    "ProdIncidentResponsePlugin",
     "QualityGate",
     "QualityGateConfig",
     "QualityReport",
