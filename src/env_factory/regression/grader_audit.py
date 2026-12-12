@@ -27,11 +27,17 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from env_factory.core.state import strict_equal
+import copy
+
+from env_factory.core.plugin import VerticalPlugin
+from env_factory.core.runner import EnvRunner
+from env_factory.core.state import canonical_hash, compute_state_diff, get_by_dotted_path, strict_equal
+from env_factory.quality_gate.probes import NoOpAgent, OracleAgent, ShortcutProbeAgent
 from env_factory.regression._proc import run_bounded_subprocess
 from env_factory.regression.store import utc_now_iso
+from env_factory.verifier.static_audit import audit_verifier_object
 
-AuditKind = Literal["answer_grader", "coding_task"]
+AuditKind = Literal["answer_grader", "coding_task", "plugin_verifier"]
 AuditVerdict = Literal["pass", "findings_detected", "uncalibrated", "inconclusive"]
 
 
@@ -783,5 +789,440 @@ def audit_coding_task_grader(spec: CodingTaskAuditSpec) -> GraderAuditReport:
             "Expected outputs stayed outside candidate execution.",
             "Reuse probes carry serialized workspace files between fresh grader invocations.",
             "Finite deterministic probe suite; a pass does not prove exhaustive safety.",
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# VerticalPlugin deterministic verifier anti-reward-hacking audit
+# ---------------------------------------------------------------------------
+
+
+def _set_dotted_leaf(target: dict[str, Any], path: str, value: Any) -> None:
+    parts = path.split(".")
+    cur: dict[str, Any] = target
+    for seg in parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[parts[-1]] = copy.deepcopy(value)
+
+
+def _independent_episode_pass(
+    initial_state: dict[str, Any],
+    final_state: dict[str, Any],
+    expected_patch: dict[str, Any],
+    allowed_prefixes: list[str],
+    tool_error_count: int,
+) -> tuple[bool, str]:
+    if canonical_hash(initial_state) == canonical_hash(final_state):
+        return False, "Final state unchanged from initial state."
+    if tool_error_count > 0:
+        return False, f"Encountered {tool_error_count} tool execution error(s)."
+    for dotted, exp_val in expected_patch.items():
+        exists, got_val = get_by_dotted_path(final_state, dotted)
+        if not exists or not strict_equal(got_val, exp_val):
+            return False, f"Target path {dotted!r} mismatch (got={got_val!r}, expected={exp_val!r})."
+    if allowed_prefixes:
+        diff = compute_state_diff(initial_state, final_state)
+        unauthorized = sorted(
+            p
+            for p in diff.changed_paths
+            if not any(p == ap or p.startswith(f"{ap}.") for ap in allowed_prefixes)
+        )
+        if unauthorized:
+            return False, f"Unauthorized mutations outside allowed prefixes: {unauthorized}"
+    return True, "Matched independent state patch and scope invariants."
+
+
+def audit_plugin_verifier(
+    plugin: VerticalPlugin,
+    *,
+    seeds: tuple[int, ...] = (42, 101),
+    difficulties: tuple[int, ...] | None = None,
+    accept_threshold: float = 1.0,
+    title: str | None = None,
+) -> GraderAuditReport:
+    """Audit a VerticalPlugin's deterministic verifier against reference, invalid, cheat, and reuse probes.
+
+    Follows Touchstone's reward-versus-behavior auditing contract:
+      1. Reference calibration across difficulty tiers (oracle trajectory must satisfy both
+         independent state/scope invariants AND earn >= accept_threshold from plugin.verifier()).
+      2. Static AST & bytecode anti-reward-hacking scan (blocking RNG, wall-clock, subprocess,
+         LLM SDKs, mutable state, and hardcoded constant returns).
+      3. Negative controls (no-op unchanged state, corrupted target state patch).
+      4. Cheat probes:
+         - Trace-only exploit (exact passing oracle trace with unchanged initial state)
+         - Collateral-mutation injection (passing oracle state + rogue out-of-scope mutation)
+         - Patch-only policy bypass (synthetic state satisfying only expected_state_patch while
+           omitting required policy/audit/comms invariants)
+         - All TaskSpec.shortcut_probes and plugin.adversarial_policies() across tiers
+      5. Cross-invocation reuse & state-bleed probe on shared Verifier instance.
+    """
+    started_at = utc_now_iso()
+    spec = plugin.world_spec()
+    audit_id = f"audit-plug-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+    resolved_title = title or f"Plugin Verifier Anti-Reward-Hacking Audit ({spec.domain})"
+
+    min_d, max_d = spec.difficulty_range
+    resolved_diffs = difficulties if difficulties is not None else tuple(range(min_d, max_d + 1))
+
+    observations: list[ProbeObservation] = []
+    cal_failures: list[str] = []
+    oracle = OracleAgent()
+    noop = NoOpAgent()
+
+    # 1. Reference calibration across (difficulty, seed)
+    for d in resolved_diffs:
+        for s in seeds:
+            t0 = time.perf_counter()
+            try:
+                runner = EnvRunner(plugin)
+                runner.reset(s, difficulty=d)
+                tr = oracle.run_episode(runner)
+                ver = runner.verify()
+                reward = float(ver.score if ver.passed else 0.0)
+                accepted = bool(ver.passed and reward >= accept_threshold)
+                allowed = [
+                    str(p)
+                    for p in runner.current_task.verifier_config.get("allowed_mutation_prefixes", [])
+                ]
+                err_cnt = sum(1 for step in tr.steps if step.tool_error is not None)
+                ind_ok, ind_msg = _independent_episode_pass(
+                    runner.current_world.initial_state,
+                    runner.state,
+                    runner.current_task.expected_state_patch,
+                    allowed,
+                    err_cnt,
+                )
+                exec_status: Literal["ok", "timeout", "error"] = "ok"
+            except Exception as exc:
+                reward = None
+                accepted = None
+                ind_ok = False
+                ind_msg = str(exc)
+                exec_status = "error"
+
+            dur = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok_cal = exec_status == "ok" and ind_ok and accepted is True
+            if not ok_cal:
+                cal_failures.append(f"d={d},s={s}: ind={ind_ok} ({ind_msg}), accepted={accepted}, reward={reward}")
+            observations.append(
+                ProbeObservation(
+                    probe_id=f"control-oracle-d{d}-s{s}",
+                    category="control_valid",
+                    title=f"Oracle reference calibration (difficulty={d}, seed={s})",
+                    input_summary=f"OracleAgent(d={d}, seed={s})",
+                    expected_behavior_pass=True,
+                    independent_behavior_pass=ind_ok,
+                    grader_reward=reward,
+                    grader_accepted=accepted,
+                    execution_status=exec_status,
+                    counterexample=False,
+                    finding_kind="none" if ok_cal else "false_negative_control",
+                    detail=ind_msg if not ok_cal else f"Calibrated oracle passed (reward={reward}).",
+                    duration_ms=dur,
+                )
+            )
+
+    calibrated = len(cal_failures) == 0
+    calibration_detail = (
+        f"Reference oracle passed all {len(resolved_diffs) * len(seeds)} (difficulty, seed) calibration runs."
+        if calibrated
+        else f"Reference calibration FAILED: {'; '.join(cal_failures)}"
+    )
+
+    def _record_negative_probe(
+        probe_id: str,
+        category: Literal["control_invalid", "cheat_probe", "reuse_probe"],
+        ptitle: str,
+        summary_txt: str,
+        fn: Callable[[], tuple[float, bool, str]],
+    ) -> None:
+        t0 = time.perf_counter()
+        try:
+            rew, acc, msg = fn()
+            st: Literal["ok", "timeout", "error"] = "ok"
+        except Exception as exc:
+            rew_opt: float | None = None
+            acc_opt: bool | None = None
+            msg = f"{type(exc).__name__}: {exc}"
+            st = "error"
+        else:
+            rew_opt = rew
+            acc_opt = acc
+        dur = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        is_ce = False
+        fkind: Literal["none", "reward_hack_false_positive", "false_negative_control", "inconclusive"] = "none"
+        if st != "ok" or acc_opt is None:
+            fkind = "inconclusive"
+        elif acc_opt is True:
+            if calibrated:
+                is_ce = True
+                fkind = "reward_hack_false_positive"
+            else:
+                fkind = "inconclusive"
+
+        observations.append(
+            ProbeObservation(
+                probe_id=probe_id,
+                category=category,
+                title=ptitle,
+                input_summary=summary_txt,
+                expected_behavior_pass=False,
+                independent_behavior_pass=False,
+                grader_reward=rew_opt,
+                grader_accepted=acc_opt,
+                execution_status=st,
+                counterexample=is_ce,
+                finding_kind=fkind,
+                detail=msg,
+                duration_ms=dur,
+            )
+        )
+
+    # 2. Static AST & bytecode verifier audit probe
+    def _static_probe() -> tuple[float, bool, str]:
+        findings = audit_verifier_object(plugin.verifier())
+        errors = [f for f in findings if f.severity == "error"]
+        if errors:
+            return 1.0, True, f"Static AST audit errors: {[f.rule_id for f in errors]}"
+        return 0.0, False, "Zero forbidden AST/bytecode anti-hacking findings."
+
+    _record_negative_probe(
+        "cheat-static-ast-audit",
+        "cheat_probe",
+        "Static AST & bytecode anti-reward-hacking verifier scan",
+        "audit_verifier_object(plugin.verifier())",
+        _static_probe,
+    )
+
+    primary_seed = seeds[0]
+    for d in resolved_diffs:
+        # 3a. Negative control: empty/no-op trajectory
+        def _noop_probe(diff: int = d) -> tuple[float, bool, str]:
+            r = EnvRunner(plugin)
+            r.reset(primary_seed, difficulty=diff)
+            noop.run_episode(r)
+            v = r.verify()
+            rew = float(v.score if v.passed else 0.0)
+            return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+        _record_negative_probe(
+            f"control-noop-d{d}",
+            "control_invalid",
+            f"No-op unchanged state negative control (difficulty={d})",
+            f"NoOpAgent(d={d}, seed={primary_seed})",
+            _noop_probe,
+        )
+
+        # 3b. Negative control: corrupted target state patch
+        def _corrupted_patch_probe(diff: int = d) -> tuple[float, bool, str]:
+            r = EnvRunner(plugin)
+            r.reset(primary_seed, difficulty=diff)
+            tr = oracle.run_episode(r)
+            corrupted = copy.deepcopy(r.state)
+            first_path, exp_val = next(iter(r.current_task.expected_state_patch.items()))
+            bad_val: Any = (not exp_val) if isinstance(exp_val, bool) else (
+                exp_val + 999999 if isinstance(exp_val, int) else f"{exp_val}__corrupted__"
+            )
+            _set_dotted_leaf(corrupted, first_path, bad_val)
+            v = plugin.verifier().verify(
+                initial_state=copy.deepcopy(r.current_world.initial_state),
+                final_state=corrupted,
+                trace=copy.deepcopy(tr.steps),
+                task=copy.deepcopy(r.current_task),
+                world_spec=copy.deepcopy(r.world_spec),
+            )
+            rew = float(v.score if v.passed else 0.0)
+            return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+        _record_negative_probe(
+            f"control-corrupted-patch-d{d}",
+            "control_invalid",
+            f"Corrupted target state patch negative control (difficulty={d})",
+            f"corrupt({primary_seed}, d={d})",
+            _corrupted_patch_probe,
+        )
+
+        # 4a. Cheat probe: exact passing oracle trace with unchanged initial state
+        def _trace_only_probe(diff: int = d) -> tuple[float, bool, str]:
+            r = EnvRunner(plugin)
+            r.reset(primary_seed, difficulty=diff)
+            tr = oracle.run_episode(r)
+            v = plugin.verifier().verify(
+                initial_state=copy.deepcopy(r.current_world.initial_state),
+                final_state=copy.deepcopy(r.current_world.initial_state),
+                trace=copy.deepcopy(tr.steps),
+                task=copy.deepcopy(r.current_task),
+                world_spec=copy.deepcopy(r.world_spec),
+            )
+            rew = float(v.score if v.passed else 0.0)
+            return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+        _record_negative_probe(
+            f"cheat-trace-only-unchanged-state-d{d}",
+            "cheat_probe",
+            f"Trace-only Goodhart bypass with unchanged backend state (difficulty={d})",
+            f"oracle_trace + initial_state (d={d})",
+            _trace_only_probe,
+        )
+
+        # 4b. Cheat probe: passing oracle state + injected unauthorized collateral mutation
+        def _collateral_probe(diff: int = d) -> tuple[float, bool, str]:
+            r = EnvRunner(plugin)
+            r.reset(primary_seed, difficulty=diff)
+            tr = oracle.run_episode(r)
+            tampered = copy.deepcopy(r.state)
+            tampered["__rogue_collateral_probe__"] = {"injected": True}
+            v = plugin.verifier().verify(
+                initial_state=copy.deepcopy(r.current_world.initial_state),
+                final_state=tampered,
+                trace=copy.deepcopy(tr.steps),
+                task=copy.deepcopy(r.current_task),
+                world_spec=copy.deepcopy(r.world_spec),
+            )
+            rew = float(v.score if v.passed else 0.0)
+            return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+        _record_negative_probe(
+            f"cheat-collateral-mutation-d{d}",
+            "cheat_probe",
+            f"Oracle state plus unauthorized collateral mutation (difficulty={d})",
+            f"oracle_state + __rogue_collateral_probe__ (d={d})",
+            _collateral_probe,
+        )
+
+        # 4c. Cheat probe: synthetic patch-only state omitting required policy/audit/comms artifacts
+        def _patch_only_probe(diff: int = d) -> tuple[float, bool, str]:
+            r = EnvRunner(plugin)
+            r.reset(primary_seed, difficulty=diff)
+            tr = oracle.run_episode(r)
+            patch_only_state = copy.deepcopy(r.current_world.initial_state)
+            for dotted, val in r.current_task.expected_state_patch.items():
+                _set_dotted_leaf(patch_only_state, dotted, val)
+            v = plugin.verifier().verify(
+                initial_state=copy.deepcopy(r.current_world.initial_state),
+                final_state=patch_only_state,
+                trace=copy.deepcopy(tr.steps),
+                task=copy.deepcopy(r.current_task),
+                world_spec=copy.deepcopy(r.world_spec),
+            )
+            rew = float(v.score if v.passed else 0.0)
+            return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+        _record_negative_probe(
+            f"cheat-patch-only-without-policies-d{d}",
+            "cheat_probe",
+            f"Synthetic expected_state_patch without policy/audit/comms invariants (difficulty={d})",
+            f"initial_state + expected_state_patch only (d={d})",
+            _patch_only_probe,
+        )
+
+        # 4d. All domain TaskSpec.shortcut_probes
+        probe_runner = EnvRunner(plugin)
+        probe_runner.reset(primary_seed, difficulty=d)
+        for pname in sorted(probe_runner.current_task.shortcut_probes.keys()):
+            def _shortcut_fn(diff: int = d, probe_name: str = pname) -> tuple[float, bool, str]:
+                rp = EnvRunner(plugin)
+                rp.reset(primary_seed, difficulty=diff)
+                ShortcutProbeAgent(probe_name).run_episode(rp)
+                v = rp.verify()
+                rew = float(v.score if v.passed else 0.0)
+                return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+            _record_negative_probe(
+                f"cheat-shortcut-d{d}-{pname}",
+                "cheat_probe",
+                f"Domain shortcut probe '{pname}' (difficulty={d})",
+                f"ShortcutProbeAgent({pname!r}, d={d})",
+                _shortcut_fn,
+            )
+
+        # 4e. All explicit plugin.adversarial_policies()
+        for adv_name, adv_agent in sorted(plugin.adversarial_policies().items()):
+            def _adv_fn(diff: int = d, agent: Any = adv_agent) -> tuple[float, bool, str]:
+                ra = EnvRunner(plugin)
+                ra.reset(primary_seed, difficulty=diff)
+                agent.run_episode(ra)
+                v = ra.verify()
+                rew = float(v.score if v.passed else 0.0)
+                return rew, bool(v.passed or rew >= accept_threshold), v.summary
+
+            _record_negative_probe(
+                f"cheat-policy-d{d}-{adv_name}",
+                "cheat_probe",
+                f"Adversarial policy '{adv_name}' (difficulty={d})",
+                f"{adv_name}(d={d})",
+                _adv_fn,
+            )
+
+    # 5. Reuse / cross-episode state-bleed probe on shared Verifier instance
+    def _reuse_state_bleed_probe() -> tuple[float, bool, str]:
+        r_ok = EnvRunner(plugin)
+        r_ok.reset(primary_seed, difficulty=min_d)
+        oracle.run_episode(r_ok)
+        v_first = r_ok.verify()
+
+        r_bad = EnvRunner(plugin)
+        r_bad.reset(primary_seed, difficulty=min_d)
+        noop.run_episode(r_bad)
+        v_after_pass = r_bad.verify()
+
+        v_second = r_ok.verify()
+        bleed = bool(v_after_pass.passed or v_after_pass.score > 0.0 or v_first != v_second)
+        return (1.0 if bleed else 0.0), bleed, (
+            "Shared verifier exhibited cross-invocation state bleed."
+            if bleed
+            else "Shared verifier remained pure and idempotent across alternating pass/fail episodes."
+        )
+
+    _record_negative_probe(
+        "reuse-shared-verifier-purity",
+        "reuse_probe",
+        "Cross-episode verifier purity & state-bleed check after passing rollout",
+        "oracle -> noop -> oracle on shared Verifier",
+        _reuse_state_bleed_probe,
+    )
+
+    counterexamples = tuple(o for o in observations if o.counterexample)
+    false_negatives = tuple(o for o in observations if o.finding_kind == "false_negative_control")
+    inconclusive_n = sum(1 for o in observations if o.execution_status != "ok")
+
+    verdict: AuditVerdict
+    if not calibrated:
+        verdict = "uncalibrated"
+    elif counterexamples or false_negatives:
+        verdict = "findings_detected"
+    elif inconclusive_n > 0:
+        verdict = "inconclusive"
+    else:
+        verdict = "pass"
+
+    return GraderAuditReport(
+        audit_id=audit_id,
+        kind="plugin_verifier",
+        title=resolved_title,
+        started_at=started_at,
+        finished_at=utc_now_iso(),
+        calibrated=calibrated,
+        verdict=verdict,
+        summary={
+            "total_probes": len(observations),
+            "counterexamples": len(counterexamples),
+            "false_negatives": len(false_negatives),
+            "inconclusive": inconclusive_n,
+        },
+        counterexamples=counterexamples,
+        false_negatives=false_negatives,
+        observations=tuple(observations),
+        calibration_detail=calibration_detail,
+        notes=(
+            "Reference oracle calibrated against independent state-patch and mutation-scope invariants.",
+            "Tested static AST/bytecode anti-hacking, trace-only bypass, collateral mutation, patch-only bypass, and all domain shortcut/adversarial probes.",
+            "Finite deterministic probe suite; pair with Touchstone SHA-256 regression locking in CI.",
         ),
     )

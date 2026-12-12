@@ -11,6 +11,7 @@ from typing import Any
 
 from env_factory.core.plugin import PluginRegistry
 from env_factory.core.runner import EnvRunner
+from env_factory.plugins.enterprise_tool_use import EnterpriseToolUsePlugin
 from env_factory.plugins.ledger_ops import LedgerOpsPlugin
 from env_factory.quality_gate import CalibratedBaselinePolicy, QualityGate, QualityGateConfig
 from env_factory.regression import (
@@ -21,6 +22,7 @@ from env_factory.regression import (
     SuiteStoreError,
     audit_answer_grader,
     audit_coding_task_grader,
+    audit_plugin_verifier,
     build_demo_coding_task_spec,
     build_demo_cpu_comparison_manifest,
     check_suite,
@@ -39,6 +41,7 @@ from env_factory.regression import (
 def default_registry() -> PluginRegistry:
     reg = PluginRegistry()
     reg.register(LedgerOpsPlugin())
+    reg.register(EnterpriseToolUsePlugin())
     return reg
 
 
@@ -132,6 +135,7 @@ def _add_regression_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     )
     ga_grp.add_argument("--answer-command", default=None, help="Command reading {response, ground_truth} JSON on stdin.")
     ga_grp.add_argument("--coding-spec", default=None, help="Path to a CodingTaskAuditSpec JSON file.")
+    ga_grp.add_argument("--plugin", dest="audit_plugin_domain", default=None, help="Audit a registered VerticalPlugin verifier.")
     p_ga.add_argument("--ground-truth", default="42")
     p_ga.add_argument("--answer-format", choices=["boxed", "answer_line", "gsm8k", "plain"], default="boxed")
 
@@ -293,6 +297,8 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
                     answer_format=args.answer_format,
                     title=f"Answer Grader Audit ({args.answer_command})",
                 )
+            elif args.audit_plugin_domain:
+                report = audit_plugin_verifier(reg.get(args.audit_plugin_domain))
             else:
                 spec_data = json.loads(Path(args.coding_spec).read_text(encoding="utf-8"))
                 report = audit_coding_task_grader(CodingTaskAuditSpec.model_validate(spec_data))
@@ -345,6 +351,18 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.add_argument("--difficulty", type=int, default=3)
     p_gate.add_argument("--simulate-baseline-prob", type=float, default=None)
 
+    p_pipe = sub.add_parser(
+        "pipeline",
+        help="Generate and verify a full lab-ready RL dataset, Touchstone audit, and runtime bundle for a plugin.",
+    )
+    p_pipe.add_argument("domain", default="enterprise_tool_use", nargs="?")
+    p_pipe.add_argument("--output-dir", required=True, help="Target directory for deliverable bundle artifacts.")
+    p_pipe.add_argument("--train-per-tier", type=int, default=15)
+    p_pipe.add_argument("--val-per-tier", type=int, default=5)
+    p_pipe.add_argument("--test-per-tier", type=int, default=5)
+    p_pipe.add_argument("--baseline-rollouts-per-task", type=int, default=4)
+    p_pipe.add_argument("--harbor-bundles-per-tier", type=int, default=1)
+
     _add_regression_subparser(sub)
 
     args = parser.parse_args(argv)
@@ -362,6 +380,24 @@ def main(argv: list[str] | None = None) -> int:
     except KeyError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
+
+    if args.cmd == "pipeline":
+        from env_factory.pipeline import DeliverablePipelineConfig, run_deliverable_pipeline
+
+        try:
+            cfg = DeliverablePipelineConfig(
+                train_per_tier=args.train_per_tier,
+                val_per_tier=args.val_per_tier,
+                test_per_tier=args.test_per_tier,
+                baseline_rollouts_per_task=args.baseline_rollouts_per_task,
+                harbor_bundles_per_tier=args.harbor_bundles_per_tier,
+            )
+            scorecard = run_deliverable_pipeline(plugin, args.output_dir, config=cfg)
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 2
+        print(json.dumps(scorecard.model_dump(mode="json"), indent=2, sort_keys=True))
+        return 0 if scorecard.pipeline_passed else 2
 
     if args.cmd == "smoke":
         try:

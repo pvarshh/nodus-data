@@ -70,7 +70,7 @@ jobs:
           import textwrap
           from pathlib import Path
 
-          from env_factory import LedgerOpsPlugin, export_harbor_bundle
+          from env_factory import EnterpriseToolUsePlugin, LedgerOpsPlugin, export_harbor_bundle
 
           def run_cmd(cmd, *, cwd=None, check=True):
               print("+", " ".join(str(c) for c in cmd), flush=True)
@@ -103,13 +103,20 @@ jobs:
           with tempfile.TemporaryDirectory() as td:
               root = Path(td)
 
-              # 1. Export built-in LedgerOpsPlugin Harbor bundle
+              # 1. Export built-in LedgerOpsPlugin & EnterpriseToolUsePlugin Harbor bundles
               ledger_export = root / "ledger_export"
               ledger_bundle = export_harbor_bundle(
                   LedgerOpsPlugin(), ledger_export, seed=77, difficulty=3
               )
               assert (ledger_bundle / "environment" / "Dockerfile").is_file()
               assert (ledger_bundle / "tests" / "verifier_bundle.pkl").is_file()
+
+              enterprise_export = root / "enterprise_export"
+              enterprise_bundle = export_harbor_bundle(
+                  EnterpriseToolUsePlugin(), enterprise_export, seed=42, difficulty=4
+              )
+              assert (enterprise_bundle / "environment" / "Dockerfile").is_file()
+              assert (enterprise_bundle / "tests" / "verifier_bundle.pkl").is_file()
 
               # 2. Create a brand-new non-ledger domain plugin with arbitrary custom Python
               #    PolicyAssertions + StatePredicateCheck, export it, then DELETE the plugin source!
@@ -248,9 +255,13 @@ jobs:
               plugin_path.unlink()
               del sys.modules["cold_chain_pharma_plugin"]
 
-              # 3. Run real containerized `harbor run` (oracle + nop) on BOTH bundles!
+              # 3. Run real containerized `harbor run` (oracle + nop) on ledger, enterprise, and custom bundles!
               jobs_dir = root / "harbor_jobs"
-              for label, bundle in [("ledger", ledger_bundle), ("custom", custom_bundle)]:
+              for label, bundle in [
+                  ("ledger", ledger_bundle),
+                  ("enterprise", enterprise_bundle),
+                  ("custom", custom_bundle),
+              ]:
                   run_cmd([
                       "harbor", "run",
                       "-p", str(bundle),
@@ -536,4 +547,22 @@ jobs:
           time.sleep(0.1)
           assert len(os.listdir("/proc/self/fd")) == fds_before
           print("[PASS] OS-level sandbox verified (Landlock/rlimits/clean-env/timeout/zero FD leaks)")
+          PY
+      - name: End-to-end enterprise_tool_use deliverable pipeline smoke check
+        run: |
+          python - <<'PY'
+          import tempfile
+          from env_factory import DeliverablePipelineConfig, EnterpriseToolUsePlugin, run_deliverable_pipeline
+
+          with tempfile.TemporaryDirectory() as td:
+              sc = run_deliverable_pipeline(
+                  EnterpriseToolUsePlugin(),
+                  td,
+                  config=DeliverablePipelineConfig(train_per_tier=4, val_per_tier=2, test_per_tier=2),
+              )
+              assert sc.pipeline_passed is True, f"Pipeline failed: {sc.failure_reasons}"
+              assert sc.oracle_metrics.pass_rate == 1.0
+              assert sc.adversarial_metrics.pass_rate == 0.0
+              assert sc.touchstone.grader_audit_verdict == "pass"
+              print("[PASS] enterprise_tool_use deliverable pipeline verified end-to-end!")
           PY

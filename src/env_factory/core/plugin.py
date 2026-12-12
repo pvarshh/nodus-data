@@ -97,6 +97,14 @@ class VerticalPlugin(ABC):
     def verifier(self) -> Verifier:
         """Return the deterministic Verifier for this vertical."""
 
+    def baseline_policies(self) -> dict[str, Any]:
+        """Return optional realistic weak/baseline PolicyAgent instances keyed by policy name."""
+        return {}
+
+    def adversarial_policies(self) -> dict[str, Any]:
+        """Return optional adversarial/policy-bypass PolicyAgent instances keyed by policy name."""
+        return {}
+
 
 class PluginRegistry:
     """In-memory registry for vertical plugins."""

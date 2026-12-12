@@ -17,7 +17,7 @@ Rather than reinventing RL execution or trainer protocols, the Base factory comp
 
 ## 2. Thin Vertical Plugin Contract
 
-Every new domain implements **only** `VerticalPlugin` (5 methods) and registers via `PluginRegistry`:
+Every new domain implements `VerticalPlugin` (5 required methods + 2 optional policy hooks; see [docs/VERTICAL_PLUGIN_ONBOARDING.md](docs/VERTICAL_PLUGIN_ONBOARDING.md)) and registers via `PluginRegistry`:
 
 1. `world_spec() -> WorldSpec`: Declarative domain name, tools (JSON Schema), policies, step cap, and difficulty range.
 2. `world_gen() -> WorldGen`: Pure seed-deterministic `generate(seed, difficulty) -> WorldInstance`.
