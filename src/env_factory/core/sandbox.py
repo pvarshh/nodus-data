@@ -709,10 +709,28 @@ _RESOURCE_EXC_NAMES = frozenset({
 })
 
 
+_MAX_STDERR_BYTES = 4096
+
+
+def _drain_stderr(stream: Any, buf: bytearray, lock: threading.Lock) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            with lock:
+                buf.extend(chunk)
+                if len(buf) > _MAX_STDERR_BYTES:
+                    del buf[:-_MAX_STDERR_BYTES]
+    except (OSError, ValueError):
+        pass
+
+
 def _reap_and_cleanup(
     proc: subprocess.Popen[bytes] | None,
     sandbox_dir: str | None,
     container_name: str | None = None,
+    stderr_thread: threading.Thread | None = None,
 ) -> None:
     if container_name:
         try:
@@ -746,6 +764,8 @@ def _reap_and_cleanup(
         except Exception:
             pass
         finally:
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=1.0)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -765,11 +785,21 @@ class SandboxWorker:
         self._closed = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._container_name: str | None = None
+        self._stderr_buf = bytearray()
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
         self._sandbox_dir: str = tempfile.mkdtemp(prefix="env_factory_sbx_")
         os.chmod(self._sandbox_dir, 0o700)
         self._finalizer: weakref.finalize | None = None
         self._isolation_info: SandboxIsolationInfo | None = None
         self._start()
+
+    def _stderr_tail(self) -> str:
+        thread = self._stderr_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        with self._stderr_lock:
+            return bytes(self._stderr_buf).decode("utf-8", errors="replace").strip()
 
     @property
     def config(self) -> SandboxConfig:
@@ -864,21 +894,33 @@ class SandboxWorker:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 cwd=self._sandbox_dir,
                 bufsize=0,
                 close_fds=True,
                 start_new_session=(os.name == "posix"),
                 env=env,
             )
+            assert (
+                self._proc.stdin is not None
+                and self._proc.stdout is not None
+                and self._proc.stderr is not None
+            )
+            self._stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                args=(self._proc.stderr, self._stderr_buf, self._stderr_lock),
+                name="env-factory-sbx-stderr",
+                daemon=True,
+            )
+            self._stderr_thread.start()
             self._finalizer = weakref.finalize(
                 self,
                 _reap_and_cleanup,
                 self._proc,
                 self._sandbox_dir,
                 self._container_name,
+                self._stderr_thread,
             )
-            assert self._proc.stdin is not None and self._proc.stdout is not None
             if hasattr(os, "set_blocking"):
                 os.set_blocking(self._proc.stdin.fileno(), False)
                 os.set_blocking(self._proc.stdout.fileno(), False)
@@ -898,24 +940,37 @@ class SandboxWorker:
                     "max_ipc_bytes": cfg.max_ipc_bytes,
                 }
             ).encode("utf-8")
-            _write_all_fd_with_deadline(
-                self._proc.stdin.fileno(),
-                struct.pack(">I", len(init_cfg)) + init_cfg,
-                boot_deadline,
-                boot_timeout,
-            )
-            rdy = _read_exact_fd_with_deadline(
-                self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
-            )
-            if rdy != b"RDY!":
-                raise SandboxCrashError("Sandbox worker failed readiness handshake.")
-            hdr = _read_exact_fd_with_deadline(
-                self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
-            )
-            (meta_len,) = struct.unpack(">I", hdr)
-            meta_raw = _read_exact_fd_with_deadline(
-                self._proc.stdout.fileno(), meta_len, boot_deadline, boot_timeout
-            )
+            try:
+                _write_all_fd_with_deadline(
+                    self._proc.stdin.fileno(),
+                    struct.pack(">I", len(init_cfg)) + init_cfg,
+                    boot_deadline,
+                    boot_timeout,
+                )
+                rdy = _read_exact_fd_with_deadline(
+                    self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
+                )
+                if rdy != b"RDY!":
+                    raise SandboxCrashError("Sandbox worker failed readiness handshake.")
+                hdr = _read_exact_fd_with_deadline(
+                    self._proc.stdout.fileno(), 4, boot_deadline, boot_timeout
+                )
+                (meta_len,) = struct.unpack(">I", hdr)
+                meta_raw = _read_exact_fd_with_deadline(
+                    self._proc.stdout.fileno(), meta_len, boot_deadline, boot_timeout
+                )
+            except (EOFError, BrokenPipeError, OSError) as exc:
+                rc = self._proc.poll()
+                if rc is None:
+                    try:
+                        rc = self._proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                stderr_tail = self._stderr_tail()
+                detail = f": {stderr_tail}" if stderr_tail else ""
+                raise SandboxCrashError(
+                    f"Sandbox worker exited during startup (returncode={rc}){detail}"
+                ) from exc
             meta = json.loads(meta_raw.decode("utf-8"))
             self._isolation_info = SandboxIsolationInfo(
                 pid=self._proc.pid,
@@ -971,7 +1026,9 @@ class SandboxWorker:
                         rc = self._proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         rc = None
+                stderr_tail = self._stderr_tail()
                 self.close()
+                detail = f": {stderr_tail}" if stderr_tail else ""
                 if rc is not None and rc < 0:
                     sig_num = -rc
                     if sig_num in (signal.SIGXCPU, signal.SIGKILL, signal.SIGXFSZ):
@@ -979,10 +1036,10 @@ class SandboxWorker:
                             f"Sandbox worker terminated by OS resource limit signal {sig_num}."
                         ) from exc
                     raise SandboxCrashError(
-                        f"Sandbox worker killed by signal {sig_num}."
+                        f"Sandbox worker killed by signal {sig_num}{detail}"
                     ) from exc
                 raise SandboxCrashError(
-                    f"Sandbox worker exited unexpectedly (returncode={rc})."
+                    f"Sandbox worker exited unexpectedly (returncode={rc}){detail}"
                 ) from exc
 
             decoded = cloudpickle.loads(raw_resp)
@@ -1017,12 +1074,14 @@ class SandboxWorker:
             self._closed = True
             proc = self._proc
             container_name = self._container_name
+            stderr_thread = self._stderr_thread
             self._proc = None
             self._container_name = None
+            self._stderr_thread = None
             if self._finalizer is not None:
                 self._finalizer.detach()
                 self._finalizer = None
-            _reap_and_cleanup(proc, self._sandbox_dir, container_name)
+            _reap_and_cleanup(proc, self._sandbox_dir, container_name, stderr_thread)
 
     def __enter__(self) -> SandboxWorker:
         return self
