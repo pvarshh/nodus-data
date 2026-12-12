@@ -329,6 +329,177 @@ jobs:
               assert "tamper_seal_signature" in p_fail.stderr
               assert json.loads((bad_logs / "reward.json").read_text())["reward"] == 0.0
 
+              # 4c/4d. Live isolated tool-execution daemon multi-container Docker E2E (enterprise_tool_use):
+              #        Separate daemon container (holds real EnvBackend + ground-truth state + /artifacts)
+              #        <-> isolated Docker internal network <-> agent container (ONLY visible_state + harbor-tool)
+              #        -> separate verifier container (mounts ONLY /tests:ro + /artifacts:ro).
+              from env_factory import EnvRunner as _EnvRunner
+
+              _ent_ref = _EnvRunner(EnterpriseToolUsePlugin())
+              _ent_ref.reset(seed=42, difficulty=4)
+              _ent_forbidden = list(_ent_ref.current_task.forbidden_leak_tokens)
+              assert _ent_forbidden, "Expected non-empty forbidden_leak_tokens for enterprise_tool_use"
+
+              ent_agent_img = "env-factory-harbor-ent-agent:ci"
+              ent_daemon_img = "env-factory-harbor-ent-daemon:ci"
+              run_cmd(["docker", "build", "-t", ent_agent_img, str(enterprise_bundle / "environment")])
+              run_cmd(["docker", "build", "-t", ent_daemon_img, str(enterprise_bundle / "daemon")])
+
+              iso_net = "harbor-daemon-e2e-net"
+              run_cmd(["docker", "network", "create", "--internal", iso_net])
+              live_token = "ci-live-daemon-token-42"
+              try:
+                  # 4c. Live Oracle agent container talking to isolated daemon container
+                  ent_ok_artifacts = root / "ent_live_ok_artifacts"
+                  ent_ok_artifacts.mkdir()
+                  ent_ok_logs = root / "ent_live_ok_logs"
+                  ent_ok_logs.mkdir()
+                  run_cmd([
+                      "docker", "run", "-d",
+                      "--name", "harbor-ent-daemon-ok",
+                      "--network", iso_net,
+                      "-v", f"{ent_ok_artifacts}:/artifacts",
+                      "-e", f"HARBOR_DAEMON_TOKEN={live_token}",
+                      ent_daemon_img,
+                  ])
+                  try:
+                      for _ in range(60):
+                          hc = run_cmd([
+                              "docker", "exec", "harbor-ent-daemon-ok",
+                              "python3", "-c",
+                              "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)",
+                          ], check=False)
+                          if hc.returncode == 0:
+                              break
+                          import time as _t
+                          _t.sleep(0.2)
+                      else:
+                          raise RuntimeError("Enterprise live daemon container failed health check")
+
+                      agent_ok_script = textwrap.dedent(f"""
+                          set -euo pipefail
+                          test ! -e /daemon
+                          test ! -e /tests
+                          test ! -e /artifacts
+                          harbor-tool --url http://harbor-ent-daemon-ok:8765 health >/dev/null
+                          if harbor-tool --url http://harbor-ent-daemon-ok:8765 state >/dev/null 2>&1; then
+                            echo "ERROR: unauthenticated /state unexpectedly succeeded" >&2
+                            exit 1
+                          fi
+                          STATE_OUT="$(harbor-tool --url http://harbor-ent-daemon-ok:8765 --token {live_token} state)"
+                          python3 - "$STATE_OUT" /workspace/initial_state.json <<'EOPY'
+                          import json, sys
+                          state_out = sys.argv[1]
+                          init_raw = open(sys.argv[2], "r", encoding="utf-8").read()
+                          forbidden = {json.dumps(_ent_forbidden)}
+                          for tok in forbidden:
+                              assert tok not in state_out, f"Leaked forbidden token in /state: {{tok}}"
+                              assert tok not in init_raw, f"Leaked forbidden token in initial_state.json: {{tok}}"
+                          EOPY
+                          HARBOR_TOOL_DAEMON_URL=http://harbor-ent-daemon-ok:8765 \
+                            HARBOR_DAEMON_TOKEN={live_token} \
+                            /solution/solve.sh
+                      """)
+                      run_cmd([
+                          "docker", "run", "--rm",
+                          "--network", iso_net,
+                          "-v", f"{enterprise_bundle / 'solution'}:/solution:ro",
+                          ent_agent_img,
+                          "bash", "-c", agent_ok_script,
+                      ])
+                  finally:
+                      run_cmd(["docker", "rm", "-f", "harbor-ent-daemon-ok"], check=False)
+
+                  p_ent_ok = run_cmd([
+                      "docker", "run", "--rm",
+                      "-v", f"{enterprise_bundle / 'tests'}:/tests:ro",
+                      "-v", f"{ent_ok_artifacts}:/artifacts:ro",
+                      "-v", f"{ent_ok_logs}:/logs/verifier",
+                      "-e", "HARBOR_FINAL_STATE=/artifacts/final_state.json",
+                      ent_agent_img,
+                      "bash", "/tests/test.sh",
+                  ])
+                  assert "VERIFIED" in p_ent_ok.stdout
+                  assert json.loads((ent_ok_logs / "reward.json").read_text())["reward"] == 1.0
+
+                  # 4d. Live Adversarial/Failing agent container talking to fresh isolated daemon container
+                  ent_adv_artifacts = root / "ent_live_adv_artifacts"
+                  ent_adv_artifacts.mkdir()
+                  ent_adv_logs = root / "ent_live_adv_logs"
+                  ent_adv_logs.mkdir()
+                  run_cmd([
+                      "docker", "run", "-d",
+                      "--name", "harbor-ent-daemon-adv",
+                      "--network", iso_net,
+                      "-v", f"{ent_adv_artifacts}:/artifacts",
+                      "-e", f"HARBOR_DAEMON_TOKEN={live_token}",
+                      ent_daemon_img,
+                  ])
+                  try:
+                      for _ in range(60):
+                          hc = run_cmd([
+                              "docker", "exec", "harbor-ent-daemon-adv",
+                              "python3", "-c",
+                              "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)",
+                          ], check=False)
+                          if hc.returncode == 0:
+                              break
+                          import time as _t
+                          _t.sleep(0.2)
+                      else:
+                          raise RuntimeError("Enterprise adversarial daemon container failed health check")
+
+                      agent_adv_script = textwrap.dedent(f"""
+                          set -euo pipefail
+                          export HARBOR_TOOL_DAEMON_URL=http://harbor-ent-daemon-adv:8765
+                          export HARBOR_DAEMON_TOKEN={live_token}
+                          python3 - <<'EOPY'
+                          import urllib.error, urllib.request
+                          req = urllib.request.Request(
+                              "http://harbor-ent-daemon-adv:8765/reset",
+                              method="POST",
+                              headers={{"Authorization": "Bearer {live_token}"}},
+                          )
+                          try:
+                              urllib.request.urlopen(req, timeout=5)
+                              raise AssertionError("POST /reset unexpectedly succeeded")
+                          except urllib.error.HTTPError as exc:
+                              assert exc.code == 404, f"Expected 404 for /reset, got {{exc.code}}"
+                          EOPY
+                          harbor-tool call crm_list_tickets '{{}}' >/dev/null
+                          if harbor-tool call billing_issue_refund '{{"invoice_id":"INV-BAD","ticket_id":"TKT-BAD","amount_cents":99999,"reason":"forged"}}' >/dev/null; then
+                            echo "ERROR: forged refund unexpectedly succeeded" >&2
+                            exit 1
+                          fi
+                          harbor-tool submit >/dev/null
+                          if harbor-tool call crm_list_tickets '{{}}' >/dev/null 2>&1; then
+                            echo "ERROR: post-submit tool call unexpectedly succeeded" >&2
+                            exit 1
+                          fi
+                      """)
+                      run_cmd([
+                          "docker", "run", "--rm",
+                          "--network", iso_net,
+                          ent_agent_img,
+                          "bash", "-c", agent_adv_script,
+                      ])
+                  finally:
+                      run_cmd(["docker", "rm", "-f", "harbor-ent-daemon-adv"], check=False)
+
+                  p_ent_adv = run_cmd([
+                      "docker", "run", "--rm",
+                      "-v", f"{enterprise_bundle / 'tests'}:/tests:ro",
+                      "-v", f"{ent_adv_artifacts}:/artifacts:ro",
+                      "-v", f"{ent_adv_logs}:/logs/verifier",
+                      "-e", "HARBOR_FINAL_STATE=/artifacts/final_state.json",
+                      ent_agent_img,
+                      "bash", "/tests/test.sh",
+                  ], check=False)
+                  assert p_ent_adv.returncode == 1, f"Expected exit 1 on adversarial live daemon run, got {p_ent_adv.returncode}"
+                  assert json.loads((ent_adv_logs / "reward.json").read_text())["reward"] == 0.0
+              finally:
+                  run_cmd(["docker", "network", "rm", iso_net], check=False)
+
               # 5. Verify optional SandboxConfig(container_image=...) path live in Docker
               import os, time
               from env_factory import (
