@@ -299,7 +299,53 @@ jobs:
               assert "tamper_seal_signature" in p_fail.stderr
               assert json.loads((bad_logs / "reward.json").read_text())["reward"] == 0.0
 
-              print("HARBOR DOCKER + CUSTOM PYTHON POLICY E2E PASSED 100%!")
+              # 5. Verify optional SandboxConfig(container_image=...) path live in Docker
+              import os, time
+              from env_factory import (
+                  SandboxConfig,
+                  SandboxResourceError,
+                  SandboxTimeoutError,
+                  SandboxWorker,
+                  SandboxedEnvRunner,
+              )
+
+              os.environ["CI_HOST_SECRET"] = "must-not-enter-container"
+              container_cfg = SandboxConfig(
+                  timeout_s=10.0,
+                  cpu_time_limit_s=5,
+                  memory_limit_mb=384,
+                  container_image=image_tag,
+                  extra_env={"SANDBOX_EXTRA_TAG": "docker-verified"},
+              )
+              with SandboxedEnvRunner(LedgerOpsPlugin(), config=container_cfg) as csr:
+                  assert csr.isolation_info.container_active is True
+                  csr.reset(seed=77, difficulty=3)
+                  _, cver = csr.replay(csr.current_task.oracle_actions)
+                  assert cver.passed and cver.score == 1.0
+
+              with SandboxWorker(container_cfg) as cw:
+                  env_snapshot = cw.run_callable(
+                      lambda: (os.environ.get("SANDBOX_EXTRA_TAG"), "CI_HOST_SECRET" in os.environ)
+                  )
+                  assert env_snapshot == ("docker-verified", False), f"Unexpected container env: {env_snapshot}"
+                  try:
+                      cw.run_callable(lambda: open("/etc/hosts", "r").read())
+                      raise AssertionError("Container sandbox failed to block /etc/hosts read")
+                  except SandboxResourceError:
+                      pass
+
+              # Timeout must reap the Docker container cleanly with zero orphans left behind
+              timeout_cfg = SandboxConfig(timeout_s=1.0, cpu_time_limit_s=5, memory_limit_mb=384, container_image=image_tag)
+              with SandboxWorker(timeout_cfg) as tw:
+                  try:
+                      tw.run_callable(lambda: time.sleep(60))
+                      raise AssertionError("Container sandbox failed to enforce wall-clock timeout")
+                  except SandboxTimeoutError:
+                      pass
+              ps = run_cmd(["docker", "ps", "-aq", "--filter", "name=env-factory-sbx-"])
+              assert ps.stdout.strip() == "", f"Orphaned sandbox containers left behind: {ps.stdout!r}"
+
+              print("HARBOR DOCKER + CUSTOM PYTHON POLICY + CONTAINER SANDBOX E2E PASSED 100%!")
           PY
 
   protocol-smoke:
