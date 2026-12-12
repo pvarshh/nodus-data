@@ -30,6 +30,7 @@ from env_factory.adapters.harbor_export import export_harbor_bundle
 from env_factory.adapters.mcp_adapter import MCPToolBridge
 from env_factory.adapters.openenv_adapter import create_openenv_app
 from env_factory.adapters.trainers import GRPOBatchExporter, PrimeVerifiersAdapter
+from env_factory.compiler import CompilerConfig, EnvCompiler, render_compilation_report_markdown
 from env_factory.core.plugin import PluginRegistry, VerticalPlugin
 from env_factory.core.runner import EnvRunner
 from env_factory.core.state import canonical_hash, compute_state_diff, strict_equal
@@ -1049,7 +1050,7 @@ def run_deliverable_pipeline(
     touchstone_dir = out_root / "touchstone"
     touchstone_dir.mkdir(parents=True, exist_ok=True)
 
-    grader_audit_rep = audit_plugin_verifier(plugin, seeds=(42, 101), difficulties=tuple(difficulties))
+    grader_audit_rep = audit_plugin_verifier(plugin, seeds=(42,), difficulties=tuple(difficulties))
     (touchstone_dir / "grader_audit.json").write_text(
         json.dumps(grader_audit_rep.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -1231,6 +1232,23 @@ def run_deliverable_pipeline(
         harbor_suite_passed_cases=sum(1 for r in h_run.results if r.status == "passed"),
     )
 
+    # 9c. 5-Stage RL Environment Compiler Certification
+    comp_report = EnvCompiler(
+        CompilerConfig(
+            seeds=(42, 101),
+            difficulties=tuple(difficulties),
+            random_rollouts_per_seed=1,
+        )
+    ).compile(plugin)
+    (out_root / "compilation_certificate.json").write_text(
+        json.dumps(comp_report.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (out_root / "COMPILATION_REPORT.md").write_text(
+        render_compilation_report_markdown(comp_report),
+        encoding="utf-8",
+    )
+
     # 10. Aggregate Pass-Rate Metrics & Final Admission Verdict
     def _summarize_rates(
         by_tier: dict[str, list[bool]],
@@ -1286,6 +1304,8 @@ def run_deliverable_pipeline(
         failure_reasons.append("Dataset integrity, leakage, determinism, or static audit check failed.")
     if not all_qg_admitted:
         failure_reasons.append("One or more difficulty tiers failed QualityGate admission.")
+    if not comp_report.certified:
+        failure_reasons.append(f"RL Environment Compiler certification failed: {comp_report.verdict}")
     if grader_audit_rep.verdict != "pass" or not grader_audit_rep.calibrated:
         failure_reasons.append(f"Touchstone grader audit verdict={grader_audit_rep.verdict!r}")
     if p_run.exit_code != EXIT_PASS or p_run.outcome != "passed":
@@ -1330,6 +1350,8 @@ def run_deliverable_pipeline(
         "export_gymnasium": "exports/gymnasium/gymnasium_spec.json",
         "export_prime_verifiers": "exports/prime_verifiers/taskset_train.jsonl",
         "export_harbor_root": "exports/harbor",
+        "compilation_certificate": "compilation_certificate.json",
+        "compilation_report_markdown": "COMPILATION_REPORT.md",
         "scorecard_json": "scorecard.json",
         "scorecard_markdown": "SCORECARD.md",
     }

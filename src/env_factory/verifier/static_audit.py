@@ -985,6 +985,65 @@ def _audit_function_hardcoded_success(
             )
 
 
+
+def _is_trivial_truthiness_expr(expr: ast.AST | None) -> str | None:
+    """Detect trivially satisfiable verifier expressions like `bool(x)`, `len(x) > 0`, `x is not None`."""
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Tuple) and len(expr.elts) >= 2:
+        return _is_trivial_truthiness_expr(expr.elts[0])
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "bool" and len(expr.args) == 1:
+        return "bool(...)"
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        op = expr.ops[0]
+        right = expr.comparators[0]
+        # `x is not None`
+        if isinstance(op, ast.IsNot) and isinstance(right, ast.Constant) and right.value is None:
+            return "... is not None"
+        # `len(x) > 0` or `len(x) >= 1` or `len(x) != 0`
+        if (
+            isinstance(expr.left, ast.Call)
+            and isinstance(expr.left.func, ast.Name)
+            and expr.left.func.id == "len"
+            and len(expr.left.args) == 1
+            and isinstance(right, ast.Constant)
+            and isinstance(right.value, int)
+            and not isinstance(right.value, bool)
+        ):
+            if (isinstance(op, (ast.Gt, ast.NotEq)) and right.value == 0) or (isinstance(op, ast.GtE) and right.value == 1):
+                return "len(...) > 0"
+    return None
+
+
+def _audit_function_trivial_check(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    findings: list[StaticAuditFinding],
+) -> None:
+    """Flag verifier/check functions whose entire body is a single trivially satisfiable check."""
+    non_doc_body = [
+        stmt
+        for stmt in node.body
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+    ]
+    is_named_verifier = (
+        node.name in _VERIFIER_FUNC_NAMES
+        or node.name.startswith(("_check_", "check_", "verify_", "evaluate_", "score_"))
+    )
+    if not is_named_verifier:
+        return
+    if len(non_doc_body) == 1 and isinstance(non_doc_body[0], ast.Return):
+        desc = _is_trivial_truthiness_expr(non_doc_body[0].value)
+        if desc is not None:
+            findings.append(
+                StaticAuditFinding(
+                    "TRIVIAL_CHECK",
+                    "error",
+                    non_doc_body[0].lineno,
+                    f"Verifier function '{node.name}' reduces to a trivially satisfiable check ({desc}).",
+                )
+            )
+
+
 def _audit_lambda_hardcoded_success(
     node: ast.Lambda,
     label: str,
@@ -1246,6 +1305,13 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
             dotted = _dotted_expr(node)
             if dotted:
                 resolved = _resolve_dotted(dotted)
+                if resolved in {"math.nan", "math.inf", "cmath.nan", "cmath.inf"}:
+                    _add(
+                        "NON_FINITE_REWARD",
+                        "error",
+                        node.lineno,
+                        f"Non-finite float constant '{resolved}' is forbidden in deterministic verifiers.",
+                    )
                 if resolved == "numpy.random" or resolved.startswith("numpy.random."):
                     _add(
                         "NO_RANDOM",
@@ -1455,6 +1521,18 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                     f"Wall-clock call '{dotted or leaf_name}()' breaks verifier determinism.",
                 )
 
+            # Check float('nan') / float('inf') / float('-inf') non-finite reward constructors.
+            if leaf_name == "float" and len(node.args) == 1:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    if arg0.value.strip().lower() in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+                        _add(
+                            "NON_FINITE_REWARD",
+                            "error",
+                            node.lineno,
+                            f"Non-finite float constructor float({arg0.value!r}) is forbidden in deterministic verifiers.",
+                        )
+
             # Check forbidden calls (direct, attribute, or aliased).
             if leaf_name in _FORBIDDEN_DIRECT_CALLS:
                 rule_id, msg = _FORBIDDEN_DIRECT_CALLS[leaf_name]
@@ -1477,6 +1555,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
                         f"Function '{node.name}' uses a mutable default argument, breaking purity/idempotency.",
                     )
             _audit_function_hardcoded_success(node, findings, module_consts)
+            _audit_function_trivial_check(node, findings)
             _audit_module_mutable_mutations(node, module_mutable_vars, _add)
             _audit_attribute_mutable_state(node, _add)
 

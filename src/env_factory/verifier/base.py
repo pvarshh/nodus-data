@@ -119,6 +119,7 @@ class CompositeVerifier(Verifier):
         pass_threshold: float = 1.0,
         zero_score_on_hard_fail: bool = True,
         require_state_or_policy_check: bool = True,
+        fail_closed: bool = False,
     ) -> None:
         if isinstance(pass_threshold, bool) or not isinstance(pass_threshold, (int, float)):
             raise TypeError("pass_threshold must be a finite number in (0.0, 1.0], not bool")
@@ -129,6 +130,7 @@ class CompositeVerifier(Verifier):
         self._pass_threshold = float(pass_threshold)
         self._zero_score_on_hard_fail = zero_score_on_hard_fail
         self._require_state_or_policy_check = require_state_or_policy_check
+        self._fail_closed = bool(fail_closed)
 
     @property
     def is_deterministic(self) -> bool:
@@ -188,27 +190,62 @@ class CompositeVerifier(Verifier):
         evidences: list[CheckEvidence] = []
         hard_failed: list[str] = []
 
+        grader_breakdowns: list[dict[str, Any]] = []
         for check in all_checks:
-            ev = check.evaluate(ctx)
-            if not isinstance(ev, CheckEvidence):
-                raise TypeError(
-                    f"DeterministicCheck '{check.check_id}' must return CheckEvidence, got {type(ev).__name__}"
+            try:
+                ev = check.evaluate(ctx)
+                if not isinstance(ev, CheckEvidence):
+                    raise TypeError(
+                        f"DeterministicCheck '{check.check_id}' must return CheckEvidence, got {type(ev).__name__}"
+                    )
+                if canonical_hash(initial_state) != init_hash or canonical_hash(final_state) != final_hash:
+                    raise RuntimeError(
+                        f"DeterministicCheck '{check.check_id}' mutated state during verification; checks must be pure."
+                    )
+                if ev.check_id != check.check_id:
+                    raise ValueError(
+                        f"Check '{check.check_id}' returned mismatched check_id '{ev.check_id}'."
+                    )
+                if ev.category != check.category:
+                    raise ValueError(
+                        f"Check '{check.check_id}' returned category '{ev.category}', expected '{check.category}'."
+                    )
+                if not math.isclose(ev.weight, check.weight, rel_tol=1e-9, abs_tol=1e-12):
+                    raise ValueError(
+                        f"Check '{check.check_id}' returned mismatched weight {ev.weight}, expected {check.weight}."
+                    )
+                if (
+                    isinstance(ev.score, bool)
+                    or not isinstance(ev.score, (int, float))
+                    or not math.isfinite(ev.score)
+                    or not (0.0 <= float(ev.score) <= 1.0)
+                ):
+                    raise ValueError(
+                        f"Check '{check.check_id}' returned invalid score {ev.score!r}; expected finite float in [0.0, 1.0]."
+                    )
+            except Exception as exc:
+                if not self._fail_closed:
+                    raise
+                grader_breakdowns.append(
+                    {
+                        "check_id": check.check_id,
+                        "exception_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
                 )
-            if canonical_hash(initial_state) != init_hash or canonical_hash(final_state) != final_hash:
-                raise RuntimeError(
-                    f"DeterministicCheck '{check.check_id}' mutated state during verification; checks must be pure."
-                )
-            if ev.check_id != check.check_id:
-                raise ValueError(
-                    f"Check '{check.check_id}' returned mismatched check_id '{ev.check_id}'."
-                )
-            if ev.category != check.category:
-                raise ValueError(
-                    f"Check '{check.check_id}' returned category '{ev.category}', expected '{check.category}'."
-                )
-            if not math.isclose(ev.weight, check.weight, rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(
-                    f"Check '{check.check_id}' returned mismatched weight {ev.weight}, expected {check.weight}."
+                ev = CheckEvidence(
+                    check_id=check.check_id,
+                    category=check.category,
+                    passed=False,
+                    score=0.0,
+                    weight=check.weight,
+                    hard_constraint=True,
+                    message=f"Grader breakdown in check '{check.check_id}': {type(exc).__name__}: {exc}",
+                    details={
+                        "grader_breakdown": True,
+                        "exception_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
                 )
             evidences.append(ev)
             if (check.hard_constraint or ev.hard_constraint) and not ev.passed:
@@ -254,5 +291,121 @@ class CompositeVerifier(Verifier):
                 "hard_failed": hard_failed,
                 "changed_paths": sorted(diff.changed_paths),
                 "step_count": len(trace),
+                **(
+                    {"grader_breakdown": True, "grader_breakdowns": grader_breakdowns}
+                    if grader_breakdowns
+                    else {}
+                ),
             },
         )
+
+
+class FailClosedVerifier(Verifier):
+    """Fail-closed runtime wrapper around any Verifier.
+
+    Guarantees that a buggy check, unexpected exception, non-finite/out-of-bounds reward,
+    invalid return type, or non-deterministic flag NEVER crashes a training worker or
+    silently returns passed=True. Instead, it emits a structured VerificationResult with
+    passed=False, score=0.0, and metadata["grader_breakdown"] = True.
+    """
+
+    def __init__(self, inner: Verifier) -> None:
+        self._inner = inner
+
+    @property
+    def inner(self) -> Verifier:
+        return self._inner
+
+    @property
+    def is_deterministic(self) -> bool:
+        try:
+            return bool(self._inner.is_deterministic)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _breakdown_result(reason: str, *, exception_type: str = "GraderBreakdownError") -> VerificationResult:
+        ev = CheckEvidence(
+            check_id="verifier_runtime_guard",
+            category="custom",
+            passed=False,
+            score=0.0,
+            weight=1.0,
+            hard_constraint=True,
+            message=f"Fail-closed grader breakdown: {reason}",
+            details={
+                "grader_breakdown": True,
+                "exception_type": exception_type,
+                "error": reason,
+            },
+        )
+        return VerificationResult(
+            passed=False,
+            score=0.0,
+            deterministic=True,
+            checks=(ev,),
+            summary=f"Fail-closed grader breakdown: {reason}",
+            metadata={
+                "grader_breakdown": True,
+                "hard_failed": ["verifier_runtime_guard"],
+                "exception_type": exception_type,
+                "error": reason,
+            },
+        )
+
+    def verify(
+        self,
+        *,
+        initial_state: dict[str, Any],
+        final_state: dict[str, Any],
+        trace: tuple[StepRecord, ...],
+        task: TaskSpec,
+        world_spec: WorldSpec,
+    ) -> VerificationResult:
+        try:
+            result = self._inner.verify(
+                initial_state=initial_state,
+                final_state=final_state,
+                trace=trace,
+                task=task,
+                world_spec=world_spec,
+            )
+        except Exception as exc:
+            return self._breakdown_result(
+                f"{type(exc).__name__}: {exc}",
+                exception_type=type(exc).__name__,
+            )
+
+        if not isinstance(result, VerificationResult):
+            return self._breakdown_result(
+                f"Verifier returned {type(result).__name__} instead of VerificationResult.",
+                exception_type="TypeError",
+            )
+        if not result.deterministic:
+            return self._breakdown_result(
+                "Verifier returned deterministic=False.",
+                exception_type="NonDeterministicVerifierError",
+            )
+        score = result.score
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+            or not (0.0 <= float(score) <= 1.0)
+        ):
+            return self._breakdown_result(
+                f"Verifier returned invalid score {score!r}; expected finite float in [0.0, 1.0].",
+                exception_type="InvalidRewardError",
+            )
+        for chk in result.checks:
+            if (
+                isinstance(chk.score, bool)
+                or not isinstance(chk.score, (int, float))
+                or not math.isfinite(chk.score)
+                or not (0.0 <= float(chk.score) <= 1.0)
+            ):
+                return self._breakdown_result(
+                    f"Check '{chk.check_id}' returned invalid score {chk.score!r}.",
+                    exception_type="InvalidCheckScoreError",
+                )
+        return result
