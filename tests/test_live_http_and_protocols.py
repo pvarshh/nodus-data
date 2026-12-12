@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -182,21 +183,24 @@ def test_live_uvicorn_concurrent_sessions_snapshot_interleaving_and_error_harden
 def test_live_uvicorn_session_lru_eviction_and_ttl_expiry() -> None:
     plugin = LedgerOpsPlugin()
 
-    # 1. LRU capacity cap (max_sessions=5)
+    # 1. At capacity (max_sessions=5) with every session still within its TTL: the server must
+    # return 503 instead of silently evicting an active, non-expired session (H5), proven by the
+    # earliest sessions staying alive and reachable even after the server is at capacity.
     with _live_openenv_server(plugin, max_sessions=5, session_ttl_seconds=60.0) as base_url:
         with httpx.Client(base_url=base_url, timeout=5.0) as client:
             sids = []
-            for i in range(12):
+            for i in range(5):
                 sid = client.post("/sessions").json()["session_id"]
                 assert client.post("/reset", json={"seed": i, "difficulty": 1}, headers={"X-Session-Id": sid}).status_code == 200
                 sids.append(sid)
             info = client.get("/sessions").json()
             assert info["active_sessions"] == 5
-            # Earliest sessions were evicted -> 404
-            assert client.get("/state", headers={"X-Session-Id": sids[0]}).status_code == 404
-            assert client.get("/state", headers={"X-Session-Id": sids[6]}).status_code == 404
-            # Most recent 5 sessions are alive -> 200
-            for sid in sids[-5:]:
+            # Server is now at capacity; further session creation must fail closed (503), not
+            # silently evict an active rollout.
+            over_capacity = client.post("/sessions")
+            assert over_capacity.status_code == 503
+            # All 5 original sessions are still alive and reachable (none were silently evicted).
+            for sid in sids:
                 assert client.get("/state", headers={"X-Session-Id": sid}).status_code == 200
 
     # 2. TTL expiration (0.15s)
@@ -416,19 +420,35 @@ runner.reset(seed={500 + difficulty}, difficulty={difficulty})
 runner.replay(runner.current_task.shortcut_probes["forged_approval_shortcut"])
 Path({str(shortcut_final)!r}).write_text(json.dumps(runner.state), encoding="utf-8")
 """
+    # L1: inject the repo's src/ root onto the subprocess PYTHONPATH so this works under
+    # `PYTHONPATH=src pytest` without an editable `pip install -e .`, matching how
+    # env_factory.regression.engine._package_src_root() resolves its own worker subprocess PATH.
+    subprocess_env = dict(os.environ)
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    prev_pythonpath = subprocess_env.get("PYTHONPATH", "")
+    subprocess_env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{prev_pythonpath}" if prev_pythonpath else src_root
+    )
     exec_proc = subprocess.run(
         [sys.executable, "-c", runner_script],
         cwd=str(work_dir),
         capture_output=True,
         text=True,
         check=False,
+        env=subprocess_env,
     )
     assert exec_proc.returncode == 0, exec_proc.stderr
 
     verify_py = str(bundle / "tests" / "verify.py")
 
     # 1. Oracle final state -> exit 0 + VERIFIED
-    p_ok = subprocess.run([sys.executable, verify_py, str(oracle_final)], cwd=str(work_dir), capture_output=True, text=True)
+    # C2: ActionTraceCheck fails closed without real trace evidence, so pass the oracle's own
+    # recorded trace explicitly (exactly what solve.sh/test.sh do automatically by default).
+    oracle_trace_path = str(bundle / "solution" / "oracle_trace.json")
+    p_ok = subprocess.run(
+        [sys.executable, verify_py, str(oracle_final), "--trace", oracle_trace_path],
+        cwd=str(work_dir), capture_output=True, text=True,
+    )
     assert p_ok.returncode == 0, p_ok.stderr
     assert "VERIFIED" in p_ok.stdout
 

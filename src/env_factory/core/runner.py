@@ -70,7 +70,7 @@ def _sanitize_non_finite_floats(value: Any) -> Any:
 class EnvRunner:
     """Domain-agnostic runtime executing any VerticalPlugin deterministically."""
 
-    def __init__(self, plugin: VerticalPlugin) -> None:
+    def __init__(self, plugin: VerticalPlugin, *, shaped_terminal_reward: bool = False) -> None:
         self._plugin = plugin
         self._world_spec: WorldSpec = plugin.world_spec()
         self._world_gen = plugin.world_gen()
@@ -83,11 +83,18 @@ class EnvRunner:
             self._tool_validators[name] = _compile_tool_validator(
                 canonical_json(tool_spec.input_schema)
             )
+        # H6: opt-in shaped partial-credit terminal reward. When False (default, unchanged
+        # behavior), reward = verification.score only if the episode fully passed, else 0.0. When
+        # True, reward = verification.score unless a hard_constraint check failed, so an episode
+        # that completes most sub-goals without violating any hard policy still carries graded
+        # signal instead of every sub-threshold rollout collapsing to an identical 0.0 reward.
+        self._shaped_terminal_reward = bool(shaped_terminal_reward)
 
         self._world: WorldInstance | None = None
         self._task: TaskSpec | None = None
         self._initial_state: dict[str, Any] = {}
         self._initial_state_hash: str = ""
+        self._initial_visible_state: dict[str, Any] = {}
         self._store: StateStore | None = None
         self._trace: list[StepRecord] = []
         self._step_index: int = 0
@@ -172,6 +179,7 @@ class EnvRunner:
         self._last_verification = None
 
         visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
+        self._initial_visible_state = copy.deepcopy(visible)
         return Observation(
             step_index=0,
             message=self._task.instruction,
@@ -297,7 +305,11 @@ class EnvRunner:
         reward = 0.0
         if self.is_done:
             verification = self.verify()
-            reward = verification.score if verification.passed else 0.0
+            if self._shaped_terminal_reward:
+                hard_failed_terminal = bool(verification.metadata.get("hard_failed"))
+                reward = verification.score if not hard_failed_terminal else 0.0
+            else:
+                reward = verification.score if verification.passed else 0.0
             # Update final record with verified terminal reward.
             self._trace[-1] = tentative_record.model_copy(update={"reward": reward})
 
@@ -445,11 +457,12 @@ class EnvRunner:
 
     def clone(self) -> EnvRunner:
         """Create a state-isolated copy of this runner without re-running WorldGen/TaskGen."""
-        cloned = EnvRunner(self._plugin)
+        cloned = EnvRunner(self._plugin, shaped_terminal_reward=self._shaped_terminal_reward)
         cloned._world = copy.deepcopy(self._world)
         cloned._task = copy.deepcopy(self._task)
         cloned._initial_state = copy.deepcopy(self._initial_state)
         cloned._initial_state_hash = self._initial_state_hash
+        cloned._initial_visible_state = copy.deepcopy(self._initial_visible_state)
         cloned._store = StateStore(self._store.read()) if self._store is not None else None
         cloned._trace = copy.deepcopy(self._trace)
         cloned._step_index = self._step_index
@@ -633,4 +646,6 @@ class EnvRunner:
             steps=copy.deepcopy(tuple(self._trace)),
             verification=verification,
             total_reward=sum(s.reward for s in self._trace),
+            tools=self._world_spec.tools,
+            initial_visible_state=copy.deepcopy(self._initial_visible_state),
         )

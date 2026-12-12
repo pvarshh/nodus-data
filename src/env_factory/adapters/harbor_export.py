@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import inspect
 import json
@@ -368,11 +369,18 @@ def export_harbor_bundle(
     )
     (root / "instruction.md").write_text(instruction_md, encoding="utf-8")
 
+    # C2: only the information-barrier-filtered visible_state() is ever written into the agent's
+    # own environment/ directory (baked into the Docker image the agent runs in). The unfiltered
+    # ground-truth world.initial_state is written only under tests/ below, which a real Harbor
+    # separate-verifier-container deployment keeps outside the agent container entirely, closing
+    # the live-verified /workspace/initial_state.json hidden-state leak.
+    visible_initial_state = copy.deepcopy(plugin.backend().visible_state(copy.deepcopy(world.initial_state), task))
+    visible_initial_state_json = json.dumps(visible_initial_state, indent=2, sort_keys=True, allow_nan=False)
     initial_state_json = json.dumps(world.initial_state, indent=2, sort_keys=True, allow_nan=False)
     world_spec_json = json.dumps(spec.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False)
     task_spec_json = json.dumps(task.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False)
 
-    (root / "environment" / "initial_state.json").write_text(initial_state_json, encoding="utf-8")
+    (root / "environment" / "initial_state.json").write_text(visible_initial_state_json, encoding="utf-8")
     (root / "environment" / "world_spec.json").write_text(world_spec_json, encoding="utf-8")
 
     dockerfile = (
@@ -408,6 +416,12 @@ OUT_PATH="${1:-${HARBOR_FINAL_STATE:-/workspace/final_state.json}}"
 mkdir -p "$(dirname "$OUT_PATH")" 2>/dev/null || true
 if [ -f "$SCRIPT_DIR/oracle_final_state.json" ]; then
   cp "$SCRIPT_DIR/oracle_final_state.json" "$OUT_PATH"
+  # C2: also publish the oracle's real action trace at the default trace location so test.sh's
+  # ActionTraceCheck evaluation has real evidence for the reference solution, instead of either
+  # silently skipping it (the old vacuous-pass bug) or failing closed on a legitimate solve.
+  if [ -f "$SCRIPT_DIR/oracle_trace.json" ]; then
+    cp "$SCRIPT_DIR/oracle_trace.json" "${HARBOR_TRACE_FILE:-$(dirname "$OUT_PATH")/.harbor_trace.json}" 2>/dev/null || true
+  fi
   exit 0
 fi
 echo "Missing oracle_final_state.json in $SCRIPT_DIR" >&2
@@ -673,21 +687,11 @@ def _run_bundled_verifier(
         if trace_errors:
             return False, trace_errors
 
+    # C2: the bundled verifier always runs unmodified, including any action_trace checks. When no
+    # trace file is available, trace_records stays () and ActionTraceCheck naturally reports its
+    # required tools as missing and fails (a hard_constraint in every shipped plugin), closing the
+    # old silent-skip-and-vacuously-pass bypass without requiring a separate forced-failure branch.
     active_verifier = verifier
-    # When verify.py is invoked on final_state.json alone without --trace, skip only
-    # category=='action_trace' checks while still executing ALL state_diff, policy,
-    # predicate, budget, and custom Python checks.
-    if trace_path is None and isinstance(verifier, CompositeVerifier):
-        non_trace_checks = tuple(c for c in verifier._static_checks if c.category != "action_trace")
-        if not non_trace_checks:
-            return False, ["Bundled CompositeVerifier contains no state or policy checks."]
-        active_verifier = CompositeVerifier(
-            checks=non_trace_checks,
-            dynamic_checks_factory=None,
-            pass_threshold=verifier._pass_threshold,
-            zero_score_on_hard_fail=verifier._zero_score_on_hard_fail,
-            require_state_or_policy_check=verifier._require_state_or_policy_check,
-        )
 
     try:
         result = active_verifier.verify(
@@ -776,9 +780,13 @@ def main() -> int:
     tests_dir = Path(__file__).parent
     expected_path = tests_dir / "expected_state_patch.json"
     vspec_path = tests_dir / "verifier_spec.json"
+    # C2: tests/initial_state.json holds the full unfiltered ground truth state (only present
+    # inside the trusted verifier container's tests/ directory) and MUST be preferred for scoring;
+    # environment/initial_state.json is the agent-visible, information-barrier-filtered seed baked
+    # into the agent's own Docker image and must never be used to compute the verification diff.
     initial_candidates = [
-        tests_dir.parent / "environment" / "initial_state.json",
         tests_dir / "initial_state.json",
+        tests_dir.parent / "environment" / "initial_state.json",
     ]
     initial_path = next((p for p in initial_candidates if p.exists()), None)
 
@@ -914,8 +922,12 @@ FINAL_STATE="${1:-${HARBOR_FINAL_STATE:-/workspace/final_state.json}}"
 REWARD_DIR="${HARBOR_REWARD_DIR:-/logs/verifier}"
 mkdir -p "$REWARD_DIR" 2>/dev/null || true
 VERIFY_ARGS=("$SCRIPT_DIR/verify.py" "$FINAL_STATE")
-if [ -n "${HARBOR_TRACE_FILE:-}" ] && [ -f "${HARBOR_TRACE_FILE}" ]; then
-  VERIFY_ARGS+=("--trace" "$HARBOR_TRACE_FILE")
+# C2: default to the well-known default trace location (populated by solve.sh / a tool-execution
+# CLI) when HARBOR_TRACE_FILE is not explicitly set, since standard `harbor run` never sets it;
+# ActionTraceCheck fails closed (not vacuously passes) when no evidence is available either way.
+TRACE_CANDIDATE="${HARBOR_TRACE_FILE:-$(dirname "$FINAL_STATE")/.harbor_trace.json}"
+if [ -f "${TRACE_CANDIDATE}" ]; then
+  VERIFY_ARGS+=("--trace" "$TRACE_CANDIDATE")
 fi
 if python3 "${VERIFY_ARGS[@]}"; then
   if [ -w "$REWARD_DIR" ]; then

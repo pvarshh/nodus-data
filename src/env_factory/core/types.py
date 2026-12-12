@@ -256,3 +256,8 @@ class EpisodeTrace(BaseModel):
     steps: tuple[StepRecord, ...] = ()
     verification: VerificationResult | None = None
     total_reward: float = Field(default=0.0, allow_inf_nan=False)
+    # H6: carry the exact tool schemas and the pre-step-0 visible_state the policy observed, so
+    # GRPOBatchExporter.trace_to_messages() can reconstruct a complete train/inference-matching
+    # prompt (system tool schemas + initial state) instead of only the bare instruction string.
+    tools: tuple[ToolSpec, ...] = ()
+    initial_visible_state: dict[str, Any] = Field(default_factory=dict)

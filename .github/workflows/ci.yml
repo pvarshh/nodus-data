@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,openenv]"
+          pip install -e ".[dev,openenv,adapters]"
       - name: Run full pytest suite
         run: pytest -v
 
@@ -39,7 +39,7 @@ jobs:
       - name: Install dependencies (with CPU PyTorch)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,openenv]"
+          pip install -e ".[dev,openenv,adapters]"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Run multi-node distributed RL, OpenEnv/MCP, and Touchstone suite
         env:
@@ -58,7 +58,7 @@ jobs:
       - name: Install env-factory and Harbor CLI
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,openenv]" "harbor==0.28.0"
+          pip install -e ".[dev,openenv,adapters]" "harbor==0.28.0"
       - name: Build and verify exported Harbor tasks in Docker + harbor run
         run: |
           python - <<'PY'
@@ -390,7 +390,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,openenv]"
+          pip install -e ".[dev,openenv,adapters]"
       - name: OpenEnv + MCP + Gymnasium + OS-level sandbox smoke check
         run: |
           python - <<'PY'

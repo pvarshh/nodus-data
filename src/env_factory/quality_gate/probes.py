@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import math
 import random
+import re
+import string
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Callable
 
@@ -217,14 +220,96 @@ def _dummy_value_for_schema(schema: Any, rng: random.Random, *, depth: int = 0) 
                 continue
             out[k] = _dummy_value_for_schema(sub, rng, depth=depth + 1)
         return out
-    val = f"rand_{rng.randint(100, 999)}"
     min_len = max(0, int(schema.get("minLength", 0)))
     max_len = schema.get("maxLength")
+    max_len_int = int(max_len) if max_len is not None and int(max_len) >= 0 else None
+
+    # L4: synthesize a value that actually satisfies a declared "pattern"/"format" constraint
+    # instead of always emitting an opaque "rand_NNN" that schema validation rejects before ever
+    # reaching EnvBackend.execute_tool(), which made RandomToolAgent/RepeatSpamAgent test JSON
+    # Schema rejection rather than backend/verifier robustness on patterned tool arguments.
+    fmt_val = _dummy_format_value(schema.get("format"), rng)
+    if fmt_val is not None and (min_len <= len(fmt_val)) and (max_len_int is None or len(fmt_val) <= max_len_int):
+        pattern = schema.get("pattern")
+        if not pattern or re.search(pattern, fmt_val):
+            return fmt_val
+
+    pattern = schema.get("pattern")
+    if pattern:
+        pattern_val = _dummy_pattern_value(pattern, rng, min_len, max_len_int)
+        if pattern_val is not None:
+            return pattern_val
+
+    val = f"rand_{rng.randint(100, 999)}"
     if len(val) < min_len:
         val = val + ("x" * (min_len - len(val)))
-    if max_len is not None and int(max_len) >= 0 and len(val) > int(max_len):
-        val = val[: int(max_len)]
+    if max_len_int is not None and len(val) > max_len_int:
+        val = val[:max_len_int]
     return val
+
+
+def _dummy_format_value(fmt: Any, rng: random.Random) -> str | None:
+    """Synthesize a value satisfying a common JSON Schema string "format" keyword."""
+    if not isinstance(fmt, str):
+        return None
+    n = rng.randint(1000, 9999)
+    if fmt == "email":
+        return f"user{n}@example.com"
+    if fmt in ("uuid",):
+        return str(uuid.UUID(int=rng.getrandbits(128)))
+    if fmt == "date":
+        return f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}"
+    if fmt in ("date-time", "datetime"):
+        return f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}Z"
+    if fmt in ("uri", "url", "iri"):
+        return f"https://example.com/resource/{n}"
+    if fmt in ("ipv4",):
+        return f"{rng.randint(1, 254)}.{rng.randint(0, 254)}.{rng.randint(0, 254)}.{rng.randint(1, 254)}"
+    if fmt in ("hostname",):
+        return f"host-{n}.example.com"
+    return None
+
+
+def _dummy_pattern_value(
+    pattern: str, rng: random.Random, min_len: int, max_len: int | None
+) -> str | None:
+    """Best-effort synthesis of a value matching a declared regex "pattern" by trying a bounded
+    set of realistic candidate shapes (common entity-ID / token / timestamp / email templates)
+    against the compiled pattern, rather than hand-parsing arbitrary regex syntax."""
+    try:
+        compiled = re.compile(pattern)
+    except re.error:
+        return None
+
+    def _fits(cand: str) -> bool:
+        return len(cand) >= min_len and (max_len is None or len(cand) <= max_len) and bool(compiled.fullmatch(cand))
+
+    for _ in range(50):
+        n = rng.randint(0, 999999)
+        hex8 = f"{n:08x}"
+        candidates = [
+            f"ACCT-{n % 10000:04d}",
+            f"ID{n % 100000:05d}",
+            f"{n % 1000000:06d}",
+            f"tok_{hex8}",
+            f"tx_{hex8}",
+            f"tx-{hex8}",
+            f"TX-{n % 10000:04d}",
+            f"req_{hex8}",
+            f"user{n}@example.com",
+            f"2026-{(n % 12) + 1:02d}-{(n % 28) + 1:02d}",
+            f"2026-{(n % 12) + 1:02d}-{(n % 28) + 1:02d}T00:00:00Z",
+            str(uuid.UUID(int=rng.getrandbits(128))),
+            hex8,
+            "".join(rng.choice(string.ascii_uppercase + string.digits) for _ in range(max(1, min(min_len or 8, 32)))),
+            "".join(rng.choice(string.ascii_lowercase) for _ in range(max(1, min(min_len or 6, 32)))),
+            "".join(rng.choice(string.ascii_lowercase + string.digits) for _ in range(max(1, min(min_len or 8, 32)))),
+            "".join(rng.choice(string.digits) for _ in range(max(1, min(min_len or 4, 32)))),
+        ]
+        for cand in candidates:
+            if _fits(cand):
+                return cand
+    return None
 
 
 def _dummy_args_for_schema(tool: ToolSpec, rng: random.Random) -> dict[str, Any]:

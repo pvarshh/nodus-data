@@ -367,9 +367,45 @@ class GRPOBatchExporter:
 
     @staticmethod
     def trace_to_messages(trace: EpisodeTrace) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [
-            {"role": "user", "content": trace.instruction},
-        ]
+        """Reconstruct the full train/inference-matching prompt for one rollout (H6): the system
+        message carries the exact tool JSON schemas the policy needed to act, the first user turn
+        carries the pre-step-0 visible_state (not just the bare instruction string), each
+        assistant turn preserves the model's chain-of-thought (action.thought), and each tool
+        response turn includes the post-step visible_state update - closing the information gap
+        that silently trained/scored policies on trajectories missing the exact state and tool
+        schemas they acted on.
+        """
+        messages: list[dict[str, Any]] = []
+        if trace.tools:
+            tool_schema_json = json.dumps(
+                [
+                    {"name": t.name, "description": t.description, "parameters": t.input_schema}
+                    for t in trace.tools
+                ],
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            )
+            messages.append(
+                {
+                    "role": "system",
+                    "content": f"Available tools: {tool_schema_json}",
+                }
+            )
+        messages.append(
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "instruction": trace.instruction,
+                        "visible_state": trace.initial_visible_state,
+                    },
+                    sort_keys=True,
+                    default=str,
+                    allow_nan=False,
+                ),
+            }
+        )
         for step in trace.steps:
             messages.append(
                 {
@@ -379,6 +415,7 @@ class GRPOBatchExporter:
                             "tool": step.action.tool,
                             "arguments": step.action.arguments,
                             "is_terminal": step.action.is_terminal,
+                            "thought": step.action.thought,
                         },
                         sort_keys=True,
                         default=str,
@@ -394,6 +431,7 @@ class GRPOBatchExporter:
                         {
                             "tool_result": step.observation.tool_result,
                             "error": step.tool_error,
+                            "visible_state": step.observation.visible_state,
                         },
                         sort_keys=True,
                         default=str,
