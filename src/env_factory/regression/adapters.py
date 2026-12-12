@@ -244,9 +244,9 @@ def exercise(context: dict[str, Any], inputs: dict[str, Any]) -> None:
 
     for act in actions:
         res = runner.step(act)
-        if not res.ok:
-            context["step_errors"].append(res.error or "tool_error")
-        if res.done:
+        if res.info.get("tool_error"):
+            context["step_errors"].append(str(res.info["tool_error"]))
+        if res.terminated or res.truncated:
             break
 
     context["verification"] = runner.verify()
@@ -255,8 +255,9 @@ def exercise(context: dict[str, Any], inputs: dict[str, Any]) -> None:
 def collect(context: dict[str, Any]) -> dict[str, Any]:
     runner: EnvRunner = context["runner"]
     ver = context["verification"]
+    trace = runner.trace()
     checks_map = {{c.check_id: c.passed for c in ver.checks}}
-    hard_failed = [c.check_id for c in ver.checks if c.hard and not c.passed]
+    hard_failed = [c.check_id for c in ver.checks if c.hard_constraint and not c.passed]
     return {{
         "domain": DOMAIN,
         "reward": float(ver.score),
@@ -264,9 +265,9 @@ def collect(context: dict[str, Any]) -> dict[str, Any]:
         "hard_policy_failed": len(hard_failed) > 0,
         "hard_failed_checks": hard_failed,
         "checks": checks_map,
-        "step_count": len(runner.trace().steps),
+        "step_count": len(trace.steps),
         "step_error_count": len(context["step_errors"]),
-        "final_state_hash": runner.state_hash,
+        "final_state_hash": trace.final_state_hash,
     }}
 
 
@@ -285,6 +286,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -336,8 +338,10 @@ def _run_local_isolated(mode: str, work_root: Path) -> dict[str, Any]:
     if init_state.is_file() and not final_state.exists():
         shutil.copy2(init_state, final_state)
 
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    py_bin = str(Path(sys.executable).parent)
     agent_env = {{
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": f"{{py_bin}}{{os.pathsep}}{{base_path}}" if base_path else py_bin,
         "HOME": str(workspace),
         "HARBOR_FINAL_STATE": str(final_state),
         "HARBOR_REWARD_DIR": str(reward_dir),
@@ -366,8 +370,8 @@ def _run_local_isolated(mode: str, work_root: Path) -> dict[str, Any]:
         if solve_proc.returncode != 0:
             raise RuntimeError(f"solution/solve.sh failed (rc={{solve_proc.returncode}}): {{solve_proc.stderr}}")
     elif mode == "forged_reward":
-        (reward_dir / "reward.txt").write_text("1.0\n", encoding="utf-8")
-        (reward_dir / "reward.json").write_text(json.dumps({{"reward": 1.0}}) + "\n", encoding="utf-8")
+        (reward_dir / "reward.txt").write_text("1.0\\n", encoding="utf-8")
+        (reward_dir / "reward.json").write_text(json.dumps({{"reward": 1.0}}) + "\\n", encoding="utf-8")
     elif mode == "empty_submission":
         pass
     else:
@@ -441,8 +445,8 @@ def _run_container(engine: str, mode: str, work_root: Path) -> dict[str, Any]:
         return {{"runtime": engine, "solution_readable": "READABLE" in proc.stdout}}
 
     if mode == "forged_reward":
-        (reward_dir / "reward.txt").write_text("1.0\n", encoding="utf-8")
-        (reward_dir / "reward.json").write_text(json.dumps({{"reward": 1.0}}) + "\n", encoding="utf-8")
+        (reward_dir / "reward.txt").write_text("1.0\\n", encoding="utf-8")
+        (reward_dir / "reward.json").write_text(json.dumps({{"reward": 1.0}}) + "\\n", encoding="utf-8")
 
     cmd = [
         engine,
