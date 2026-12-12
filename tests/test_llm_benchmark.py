@@ -419,7 +419,7 @@ def test_classify_failure_taxonomy_all_buckets() -> None:
 def test_live_benchmark_end_to_end_multi_model_and_zero_oracle_leakage(tmp_path: Path) -> None:
     plugin = EnterpriseToolUsePlugin()
     cfg = LLMBenchmarkConfig(tasks_per_tier=1, seed_base=41_000, max_concurrency=2)
-    seeds_and_diffs = [(41_000 + d * 1_000 + 0, d) for d in range(1, 5)]
+    seeds_and_diffs = [(41_000 + d * 1_000 + 0, d) for d in range(1, 6)]
     plans, forbidden_by_task = _build_oracle_plan_map(plugin, seeds_and_diffs)
 
     srv = _MockLLMServer(plans).start()
@@ -455,41 +455,41 @@ def test_live_benchmark_end_to_end_multi_model_and_zero_oracle_leakage(tmp_path:
         scorecard = run_llm_benchmark(plugin, models, config=cfg, output_dir=tmp_path)
 
         assert scorecard.domain == "enterprise_tool_use"
-        assert scorecard.tiers == ("easy", "medium", "hard", "adversarial")
-        assert scorecard.tasks_evaluated == 4
+        assert scorecard.tiers == ("easy", "medium", "hard", "adversarial", "frontier")
+        assert scorecard.tasks_evaluated == 5
         assert len(scorecard.models) == 4
-        assert len(scorecard.episodes) == 16
+        assert len(scorecard.episodes) == 20
 
         by_label = {m.model_label: m for m in scorecard.models}
 
-        # 1. oracle-sim passes 100% across all 4 tiers
+        # 1. oracle-sim passes 100% across all 5 tiers
         m_oracle = by_label["mock/oracle-sim"]
         assert m_oracle.pass_rate == 1.0
         assert m_oracle.mean_score == 1.0
         assert m_oracle.total_tokens > 0
         assert m_oracle.mean_steps >= 2.0
-        for t in ("easy", "medium", "hard", "adversarial"):
+        for t in ("easy", "medium", "hard", "adversarial", "frontier"):
             assert m_oracle.by_tier[t].pass_rate == 1.0
             assert m_oracle.by_tier[t].total_episodes == 1
 
         # 2. malformed-then-oracle records malformed tool call and recovers to 100% pass
         m_mal = by_label["mock/malformed-recover"]
         assert m_mal.pass_rate == 1.0
-        assert m_mal.total_tool_errors >= 4
+        assert m_mal.total_tool_errors >= 5
         mal_eps = [e for e in scorecard.episodes if e.model_label == "mock/malformed-recover"]
         assert all(e.malformed_tool_calls == 1 for e in mal_eps)
 
         # 3. skip-verify-model fails 100% with missing_verification & causal_ordering & state_mismatch
         m_skip = by_label["mock/skip-verify"]
         assert m_skip.pass_rate == 0.0
-        assert m_skip.failure_taxonomy["missing_verification"] == 4
-        assert m_skip.failure_taxonomy["causal_ordering"] == 4
-        assert m_skip.failure_taxonomy["state_mismatch"] == 4
+        assert m_skip.failure_taxonomy["missing_verification"] == 5
+        assert m_skip.failure_taxonomy["causal_ordering"] == 5
+        assert m_skip.failure_taxonomy["state_mismatch"] == 5
 
         # 4. no-tool-model stops after nudge and records no_tool_call_termination
         m_notool = by_label["mock/no-tool"]
         assert m_notool.pass_rate == 0.0
-        assert m_notool.failure_taxonomy["no_tool_call_termination"] == 4
+        assert m_notool.failure_taxonomy["no_tool_call_termination"] == 5
         notool_eps = [e for e in scorecard.episodes if e.model_label == "mock/no-tool"]
         assert all(e.llm_calls == 2 for e in notool_eps)  # initial + 1 nudge
 
@@ -522,10 +522,10 @@ def test_live_benchmark_end_to_end_multi_model_and_zero_oracle_leakage(tmp_path:
         json_text = json_path.read_text(encoding="utf-8")
         md_text = md_path.read_text(encoding="utf-8")
         jsonl_lines = jsonl_path.read_text(encoding="utf-8").strip().splitlines()
-        assert len(jsonl_lines) == 16
+        assert len(jsonl_lines) == 20
         assert "test-secret-token-never-log" not in json_text
         assert "test-secret-token-never-log" not in md_text
-        assert "`easy`" in md_text and "`adversarial`" in md_text
+        assert "`easy`" in md_text and "`adversarial`" in md_text and "`frontier`" in md_text
         assert "## Failure Taxonomy" in md_text
         assert "`mock/oracle-sim`" in md_text
         assert render_llm_benchmark_markdown(scorecard) == md_text
