@@ -280,6 +280,7 @@ def check_suite(
     evidence_dir: str | Path | None = None,
     case_ids: list[str] | None = None,
     env_version: str = "",
+    lock_timeout_s: float = 0.0,
 ) -> RunRecord:
     """Execute a regression suite and return an immutable RunRecord with deterministic CI exit code.
 
@@ -292,13 +293,21 @@ def check_suite(
     """
     if not math.isfinite(timeout_s) or timeout_s <= 0 or timeout_s > MAX_CASE_TIMEOUT_S:
         raise SuiteStoreError(f"timeout_s must be in (0, {MAX_CASE_TIMEOUT_S}], got {timeout_s}")
+    if (
+        isinstance(lock_timeout_s, bool)
+        or not isinstance(lock_timeout_s, (int, float))
+        or not math.isfinite(lock_timeout_s)
+        or lock_timeout_s < 0.0
+        or lock_timeout_s > MAX_CASE_TIMEOUT_S
+    ):
+        raise SuiteStoreError(f"lock_timeout_s must be in [0, {MAX_CASE_TIMEOUT_S}], got {lock_timeout_s}")
 
     store = RegressionStore(suite_dir, evidence_dir=evidence_dir)
     mode: RunMode = "experimental" if experimental else "approved"
     run_id = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
     started_at = utc_now_iso()
 
-    with store.acquire_lock():
+    with store.acquire_lock(wait_timeout_s=float(lock_timeout_s)):
         suite = store.load_suite()
         python_exe = resolve_python_executable(suite, store.suite_dir)
         if not store.adapter_path.is_file():

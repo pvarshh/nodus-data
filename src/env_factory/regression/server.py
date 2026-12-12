@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import threading
 import os
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,7 +24,13 @@ from env_factory.regression.grader_audit import (
     demo_buggy_math_answer_grader,
     demo_fixed_math_answer_grader,
 )
-from env_factory.regression.models import ApprovalDecisionKind, RegressionCase, validate_safe_id
+from env_factory.regression.models import (
+    EXIT_PASS,
+    ApprovalDecisionKind,
+    RegressionCase,
+    TrainingSessionRecord,
+    validate_safe_id,
+)
 from env_factory.regression.stack_compare import (
     LocalReleaseReview,
     StackComparisonManifest,
@@ -31,7 +38,14 @@ from env_factory.regression.stack_compare import (
     build_demo_cpu_comparison_manifest,
     run_stack_comparison,
 )
-from env_factory.regression.store import RegressionStore, SuiteLockError, SuiteStoreError, _atomic_write_text, utc_now_iso
+from env_factory.regression.store import (
+    RegressionStore,
+    SuiteLockError,
+    SuiteStoreError,
+    _atomic_write_text,
+    acquire_file_lock,
+    utc_now_iso,
+)
 from env_factory.regression.taxonomy import suggest_cases_for_suite
 
 
@@ -61,6 +75,19 @@ class CheckRequest(BaseModel):
     experimental: bool = False
     timeout_s: float = Field(default=30.0, gt=0.0, le=300.0)
     case_ids: list[str] | None = None
+    lock_timeout_s: float = Field(default=30.0, ge=0.0, le=300.0)
+
+
+class RecordTrainingSessionRequest(BaseModel):
+    gate_run_id: str = Field(..., min_length=1, max_length=128)
+    duration_seconds: float = Field(default=0.0, ge=0.0)
+    gpu_count: int = Field(default=0, ge=0)
+    command: list[str] = Field(default_factory=list)
+    command_exit_code: int = 0
+    trained_on_failing_version: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
+    started_at: str | None = None
+    finished_at: str | None = None
 
 
 class ImportCasesRequest(BaseModel):
@@ -177,7 +204,6 @@ def create_regression_app(
     suites_root = ws_root / "suites"
     audits_root = ws_root / "grader_audits"
     comparisons_root = ws_root / "comparisons"
-    comparison_lock = threading.Lock()
     suites_root.mkdir(parents=True, exist_ok=True)
     audits_root.mkdir(parents=True, exist_ok=True)
     comparisons_root.mkdir(parents=True, exist_ok=True)
@@ -255,14 +281,15 @@ def create_regression_app(
         try:
             sid = validate_safe_id(req.suite_id, "suite_id")
             dest = suites_root / sid
-            store = init_suite(
-                dest,
-                target_kind="example",
-                suite_id=sid,
-                include_starter_cases=req.include_starter_cases,
-                overwrite=req.overwrite,
-            )
-            return store.build_suite_report()
+            with acquire_file_lock(suites_root / f".{sid}.init.lock"):
+                store = init_suite(
+                    dest,
+                    target_kind="example",
+                    suite_id=sid,
+                    include_starter_cases=req.include_starter_cases,
+                    overwrite=req.overwrite,
+                )
+                return store.build_suite_report()
         except (ValueError, SuiteStoreError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -271,16 +298,17 @@ def create_regression_app(
         try:
             sid = validate_safe_id(req.suite_id or f"plugin-{req.domain}", "suite_id")
             dest = suites_root / sid
-            store = init_suite(
-                dest,
-                target_kind="plugin",
-                plugin_domain=req.domain,
-                suite_id=sid,
-                seed=req.seed,
-                difficulty=req.difficulty,
-                overwrite=req.overwrite,
-            )
-            return store.build_suite_report()
+            with acquire_file_lock(suites_root / f".{sid}.init.lock"):
+                store = init_suite(
+                    dest,
+                    target_kind="plugin",
+                    plugin_domain=req.domain,
+                    suite_id=sid,
+                    seed=req.seed,
+                    difficulty=req.difficulty,
+                    overwrite=req.overwrite,
+                )
+                return store.build_suite_report()
         except (ValueError, KeyError, SuiteStoreError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -340,12 +368,62 @@ def create_regression_app(
                 timeout_s=req.timeout_s,
                 evidence_dir=store.evidence_dir,
                 case_ids=req.case_ids,
+                lock_timeout_s=req.lock_timeout_s,
             )
             return run.model_dump(mode="json")
         except SuiteLockError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except SuiteStoreError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/suites/{suite_id}/training")
+    def list_training_sessions(suite_id: str) -> dict[str, Any]:
+        store = _get_store(suite_id)
+        return {"sessions": [s.model_dump(mode="json") for s in store.list_training_sessions()]}
+
+    @app.post("/api/suites/{suite_id}/training")
+    def record_training_session(suite_id: str, req: RecordTrainingSessionRequest) -> dict[str, Any]:
+        store = _get_store(suite_id)
+        try:
+            gate_run = store.load_run(req.gate_run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        now_iso = utc_now_iso()
+        try:
+            session_id = (
+                validate_safe_id(req.session_id, "session_id")
+                if req.session_id
+                else f"train-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        gpu_hours = (float(req.duration_seconds) / 3600.0) * max(0, int(req.gpu_count))
+        trained_on_fail = (
+            req.trained_on_failing_version
+            if req.trained_on_failing_version is not None
+            else (gate_run.exit_code != EXIT_PASS)
+        )
+        record = TrainingSessionRecord(
+            session_id=session_id,
+            suite_id=gate_run.suite_id,
+            started_at=req.started_at or now_iso,
+            finished_at=req.finished_at or now_iso,
+            duration_seconds=round(float(req.duration_seconds), 4),
+            gpu_count=max(0, int(req.gpu_count)),
+            gpu_hours=round(gpu_hours, 6),
+            adapter_sha256=gate_run.adapter_sha256,
+            gate_run_id=gate_run.run_id,
+            gate_outcome=gate_run.outcome,
+            gate_exit_code=gate_run.exit_code,
+            trained_on_failing_version=trained_on_fail,
+            command=tuple(req.command),
+            command_exit_code=req.command_exit_code,
+        )
+        store.append_training_session(record)
+        return record.model_dump(mode="json")
 
     @app.get("/api/suites/{suite_id}/runs")
     def suite_runs(suite_id: str, limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
@@ -459,7 +537,7 @@ def create_regression_app(
             safe_id = validate_safe_id(comparison_id, "comparison_id")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        with comparison_lock:
+        with acquire_file_lock(comparisons_root / f".{safe_id}.lock"):
             path = (comparisons_root / f"{safe_id}.json").resolve()
             if path.parent != comparisons_root.resolve():
                 raise HTTPException(status_code=400, detail="Invalid comparison_id path.")

@@ -9,8 +9,10 @@ import hashlib
 import io
 import json
 import os
+import math
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -91,6 +93,24 @@ def _get_thread_lock(key: str) -> threading.Lock:
         return lock
 
 
+@contextlib.contextmanager
+def acquire_file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire a process-local thread lock + cross-process fcntl.flock on lock_path."""
+    resolved = lock_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tlock = _get_thread_lock(str(resolved))
+    with tlock:
+        fd = os.open(str(resolved), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 class RegressionStore:
     """Manages a regression suite directory and its evidence/history storage.
 
@@ -161,8 +181,12 @@ class RegressionStore:
         return self.lock_path
 
     @contextlib.contextmanager
-    def acquire_lock(self) -> Iterator[None]:
-        """Acquire non-blocking exclusive flock; raises SuiteLockError if already locked."""
+    def acquire_lock(self, *, wait_timeout_s: float = 0.0) -> Iterator[None]:
+        """Acquire exclusive flock; waits up to wait_timeout_s (default 0.0 = fail-fast SuiteLockError)."""
+        if isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float)):
+            raise SuiteStoreError(f"wait_timeout_s must be a non-negative float, got {wait_timeout_s!r}")
+        if not math.isfinite(wait_timeout_s) or wait_timeout_s < 0.0:
+            raise SuiteStoreError(f"wait_timeout_s must be finite and >= 0, got {wait_timeout_s!r}")
         candidate_lock = self.lock_path
         fd: int | None = None
         try:
@@ -180,12 +204,18 @@ class RegressionStore:
                     self.evidence_dir.mkdir(parents=True, exist_ok=True)
                     fallback = self.evidence_dir / self.LOCK_FILE
                     fd = os.open(str(fallback), os.O_CREAT | os.O_RDWR, 0o644)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise SuiteLockError(
-                    f"Suite {self.suite_dir} is locked by another running check."
-                ) from exc
+            deadline = time.monotonic() + float(wait_timeout_s)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise SuiteLockError(
+                            f"Suite {self.suite_dir} is locked by another running check."
+                        ) from exc
+                    time.sleep(min(0.02, remaining))
             yield
         except SuiteLockError:
             raise
@@ -199,21 +229,42 @@ class RegressionStore:
                     os.close(fd)
 
     @contextlib.contextmanager
-    def _acquire_meta_lock(self) -> Iterator[None]:
-        """Serialize read-modify-write updates to approvals.json, reviews.jsonl, and suite.json."""
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = (self.evidence_dir / ".regression-meta.lock").resolve()
-        tlock = _get_thread_lock(str(lock_file))
-        with tlock:
-            fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
-            finally:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+    def _acquire_meta_lock(
+        self,
+        *,
+        include_suite: bool = True,
+        include_evidence: bool = True,
+    ) -> Iterator[None]:
+        """Serialize read-modify-write updates to suite.json, approvals.json, reviews.jsonl, and training.jsonl.
+
+        Acquires suite-level and evidence-level locks in deterministic sorted path order so
+        workers sharing a suite_dir with distinct --evidence-dir paths never race on approvals.json
+        or suite.json and cannot deadlock.
+        """
+        lock_paths: set[Path] = set()
+        if include_suite:
+            suite_lock = (self.suite_dir / ".regression-meta.lock").resolve()
+            if self.suite_dir.exists() and os.access(self.suite_dir, os.W_OK):
+                lock_paths.add(suite_lock)
+            else:
+                include_evidence = True
+        if include_evidence:
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            lock_paths.add((self.evidence_dir / ".regression-meta.lock").resolve())
+
+        with contextlib.ExitStack() as stack:
+            for lp in sorted(lock_paths, key=str):
+                try:
+                    stack.enter_context(acquire_file_lock(lp))
+                except OSError:
+                    # Read-only suite directory fallback: lock in writable evidence_dir instead.
+                    if lp.parent == self.suite_dir:
+                        ev_lock = (self.evidence_dir / ".regression-meta.lock").resolve()
+                        if ev_lock not in lock_paths:
+                            stack.enter_context(acquire_file_lock(ev_lock))
+                    else:
+                        raise
+            yield
 
     def load_suite(self) -> SuiteConfig:
         if not self.suite_path.is_file():
