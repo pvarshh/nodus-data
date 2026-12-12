@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "env-factory"
 version = "0.1.0"
-description = "Unified Environment Factory (Base) for synthetic RL environments with deterministic verification and automated quality gating."
+description = "Unified Environment Factory (Base) for synthetic RL environments with deterministic verification, reviewed regression suites, and automated quality gating."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,6 +18,9 @@ dependencies = [
     "websockets>=14.0",
     "cloudpickle>=3.0",
 ]
+
+[project.scripts]
+env-factory = "env_factory.cli:main"
 
 [project.optional-dependencies]
 openenv = [
