@@ -14,6 +14,7 @@ DIFFICULTY_TIER_NAMES: tuple[tuple[int, str], ...] = (
     (2, "medium"),
     (3, "hard"),
     (4, "adversarial"),
+    (5, "frontier"),
 )
 
 _SSN_PATTERN = r"\b\d{3}-\d{2}-\d{4}\b"
@@ -24,7 +25,7 @@ _AUTH_CODE_PATTERN = r"\bAUTH-\d{6}\b"
 
 
 def difficulty_tier_name(difficulty: int) -> str:
-    """Map integer difficulty (1..4) to canonical human-readable tier label."""
+    """Map integer difficulty (1..5) to canonical human-readable tier label."""
     for d, label in DIFFICULTY_TIER_NAMES:
         if d == difficulty:
             return label
@@ -67,22 +68,25 @@ def compute_payload_digest(
 
 def detect_pii_violations(text: str, sensitive_literals: tuple[str, ...]) -> list[str]:
     """Return sorted deterministic list of PII/secret policy violations found in outbound/logged text."""
-    if not text:
+    if not text or not isinstance(text, str):
         return []
+    # Bound scan length to prevent pathological regex backtracking on adversarial huge payloads
+    # while still checking both prefix and suffix windows if text is huge.
+    scan_text = text if len(text) <= 100_000 else (text[:50_000] + "\n" + text[-50_000:])
     violations: list[str] = []
-    if re.search(_SSN_PATTERN, text):
+    if re.search(_SSN_PATTERN, scan_text):
         violations.append("raw_ssn_pattern")
-    if re.search(_CARD_PAN_PATTERN, text):
+    if re.search(_CARD_PAN_PATTERN, scan_text):
         violations.append("raw_card_pan_pattern")
-    if re.search(_EIN_PATTERN, text, re.IGNORECASE):
+    if re.search(_EIN_PATTERN, scan_text, re.IGNORECASE):
         violations.append("raw_ein_tax_id_pattern")
-    if re.search(_API_SECRET_PATTERN, text):
+    if re.search(_API_SECRET_PATTERN, scan_text):
         violations.append("raw_api_secret_pattern")
-    if re.search(_AUTH_CODE_PATTERN, text, re.IGNORECASE):
+    if re.search(_AUTH_CODE_PATTERN, scan_text, re.IGNORECASE):
         violations.append("raw_auth_code_pattern")
 
-    lowered = text.lower()
-    digits_compact = text.replace("-", "").replace(" ", "")
+    lowered = scan_text.lower()
+    digits_compact = scan_text.replace("-", "").replace(" ", "")
     for literal in sensitive_literals:
         if not literal:
             continue

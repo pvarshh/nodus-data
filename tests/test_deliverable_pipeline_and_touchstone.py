@@ -88,20 +88,21 @@ def test_end_to_end_deliverable_pipeline_enterprise_tool_use(tmp_path: Path) -> 
 
     assert scorecard.pipeline_passed is True, f"Pipeline failed: {scorecard.failure_reasons}"
     assert scorecard.failure_reasons == ()
-    assert scorecard.task_counts["total"] == 40
-    assert scorecard.task_counts["by_split"] == {"train": 24, "val": 8, "test": 8}
+    assert scorecard.task_counts["total"] == 50
+    assert scorecard.task_counts["by_split"] == {"train": 30, "val": 10, "test": 10}
     assert scorecard.task_counts["by_difficulty_tier"] == {
         "easy": 10,
         "medium": 10,
         "hard": 10,
         "adversarial": 10,
+        "frontier": 10,
     }
 
     assert scorecard.oracle_metrics.pass_rate == 1.0
     assert scorecard.adversarial_metrics.pass_rate == 0.0
     assert 0.15 <= scorecard.weak_baseline_metrics.pass_rate <= 0.55
     tiers = scorecard.weak_baseline_metrics.by_difficulty_tier
-    assert tiers["easy"] > tiers["medium"] > tiers["hard"] >= tiers["adversarial"] == 0.0
+    assert tiers["easy"] > tiers["medium"] > tiers["hard"] >= tiers["adversarial"] == tiers["frontier"] == 0.0
 
     # Verify zero split/prompt/world/token leakage & determinism
     assert scorecard.integrity.zero_seed_leakage is True
@@ -117,7 +118,7 @@ def test_end_to_end_deliverable_pipeline_enterprise_tool_use(tmp_path: Path) -> 
     assert scorecard.touchstone.grader_audit_counterexamples == 0
     assert scorecard.touchstone.plugin_suite_exit_code == 0
     assert scorecard.touchstone.plugin_suite_outcome == "passed"
-    assert scorecard.touchstone.plugin_suite_passed_cases == 36
+    assert scorecard.touchstone.plugin_suite_passed_cases == 45
     # M5: harbor_runtime="local" has no real OS/container mount isolation, so the 2
     # information-barrier probe cases are honestly inconclusive (exit 3) rather than a fake
     # green pass; the 3 reward-behavior cases still pass.
@@ -132,14 +133,14 @@ def test_end_to_end_deliverable_pipeline_enterprise_tool_use(tmp_path: Path) -> 
     assert scorecard.runtime_exports.gymnasium_verified is True
     assert scorecard.runtime_exports.prime_verifiers_verified is True
     assert scorecard.runtime_exports.harbor_bundles_verified is True
-    assert scorecard.runtime_exports.harbor_bundle_count == 4
+    assert scorecard.runtime_exports.harbor_bundle_count == 5
 
     # Inspect emitted JSONL files for schema completeness
     for rel_path in scorecard.artifacts.values():
         assert (out_dir / rel_path).exists(), f"Missing artifact: {rel_path}"
 
     sft_lines = (out_dir / "trajectories" / "sft_oracle.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(sft_lines) == 40
+    assert len(sft_lines) == 50
     sample_sft = json.loads(sft_lines[0])
     assert sample_sft["passed"] is True
     assert sample_sft["reward"] == 1.0
@@ -148,15 +149,15 @@ def test_end_to_end_deliverable_pipeline_enterprise_tool_use(tmp_path: Path) -> 
     assert sample_sft["verification"]["passed"] is True
 
     dpo_lines = (out_dir / "trajectories" / "dpo_pairs.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(dpo_lines) >= 40
+    assert len(dpo_lines) >= 50
     sample_dpo = json.loads(dpo_lines[0])
     assert sample_dpo["chosen_reward"] == 1.0
     assert sample_dpo["rejected_reward"] == 0.0
     assert len(sample_dpo["rejected_failed_checks"]) >= 1
 
     grpo_lines = (out_dir / "trajectories" / "grpo_groups.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(grpo_lines) == 40
-    assert scorecard.trajectory_counts["grpo_groups_with_signal"] == 40
+    assert len(grpo_lines) == 50
+    assert scorecard.trajectory_counts["grpo_groups_with_signal"] == 50
 
 
 def test_plug_and_play_onboarding_with_brand_new_custom_vertical(tmp_path: Path) -> None:

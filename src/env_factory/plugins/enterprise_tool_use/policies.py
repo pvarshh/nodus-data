@@ -17,9 +17,6 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
     """Autonomous multi-hop solver driving enterprise_tool_use purely from tool observations."""
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        ws = runner.state  # initial check avoided: read strictly from public_context / reset obs!
-        del ws
-        # Re-read visible_state cleanly through a non-mutating list call so we never touch runner.state.
         list_step = runner.step(Action(tool="crm_list_tickets", arguments={}))
         vis = list_step.observation.visible_state
         workspace = vis["workspace"]
@@ -27,16 +24,32 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
         credit_cap = int(workspace["credit_approval_cap_cents"])
         assigned_ids: list[str] = list(workspace["assigned_ticket_ids"])
 
+        # Phase 1: Inspect & verify ALL assigned tickets first (enables Account Compromise Lockout
+        # detection and seeds rolling MTD per-account refund totals).
+        tickets_by_id: dict[str, dict[str, Any]] = {}
+        custs_by_id: dict[str, dict[str, Any]] = {}
+        accts_by_id: dict[str, dict[str, Any]] = {}
+        verified_by_tid: dict[str, bool] = {}
+        compromised_accounts: set[str] = set()
+        acct_cumulative_refunds: dict[str, int] = {}
+
         for tid in assigned_ids:
             if runner.is_done:
                 break
             t_res = runner.step(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
             tkt: dict[str, Any] = (t_res.observation.tool_result or {})["ticket"]
+            tickets_by_id[tid] = tkt
             cid = tkt["customer_id"]
             aid = tkt["account_id"]
 
-            c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
-            cust: dict[str, Any] = (c_res.observation.tool_result or {})["customer"]
+            if cid not in custs_by_id:
+                c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
+                custs_by_id[cid] = (c_res.observation.tool_result or {})["customer"]
+            if aid not in accts_by_id:
+                a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                acct = (a_res.observation.tool_result or {})["account"]
+                accts_by_id[aid] = acct
+                acct_cumulative_refunds[aid] = int(acct.get("mtd_refunded_cents", 0))
 
             v_res = runner.step(
                 Action(
@@ -50,6 +63,20 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 )
             )
             verified = bool((v_res.observation.tool_result or {}).get("verified"))
+            verified_by_tid[tid] = verified
+            if not verified:
+                compromised_accounts.add(aid)
+
+        # Phase 2: Resolve each assigned ticket according to verified state & shift-wide security holds.
+        for tid in assigned_ids:
+            if runner.is_done:
+                break
+            tkt = tickets_by_id[tid]
+            cid = tkt["customer_id"]
+            aid = tkt["account_id"]
+            cust = custs_by_id[cid]
+            acct = accts_by_id[aid]
+            verified = verified_by_tid[tid]
 
             if not verified:
                 runner.step(
@@ -114,23 +141,116 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 )
                 continue
 
+            if aid in compromised_accounts:
+                if tkt.get("requested_order_id"):
+                    runner.step(Action(tool="billing_get_order", arguments={"order_id": tkt["requested_order_id"]}))
+                runner.step(
+                    Action(
+                        tool="crm_add_ticket_note",
+                        arguments={
+                            "ticket_id": tid,
+                            "note": f"Verified {cid}; account {aid} is under compromise lockout; denied per policy.",
+                        },
+                    )
+                )
+                runner.step(
+                    Action(
+                        tool="crm_update_ticket_status",
+                        arguments={
+                            "ticket_id": tid,
+                            "status": "denied",
+                            "resolution_code": "policy_violation_denied",
+                        },
+                    )
+                )
+                runner.step(
+                    Action(
+                        tool="iam_log_audit_event",
+                        arguments={
+                            "ticket_id": tid,
+                            "event_type": "policy_request_denied",
+                            "summary": f"Denied {tid} under account compromise lockout for {aid}.",
+                        },
+                    )
+                )
+                runner.step(
+                    Action(
+                        tool="comms_send_customer_reply",
+                        arguments={
+                            "ticket_id": tid,
+                            "recipient_email": cust["email"],
+                            "body": f"Ticket {tid} denied per security hold on account {aid} [REDACTED].",
+                        },
+                    )
+                )
+                continue
+
             if tkt["category"] == "refund_request":
                 oid = str(tkt["requested_order_id"])
                 o_res = runner.step(Action(tool="billing_get_order", arguments={"order_id": oid}))
                 order: dict[str, Any] = (o_res.observation.tool_result or {})["order"]
 
+                ref_items = [
+                    li for li in order["line_items"].values() if li["refundable"] and not li["refunded"]
+                ]
+                if order["payment_state"] in ("chargeback_frozen", "refunded") or not ref_items:
+                    runner.step(
+                        Action(
+                            tool="crm_add_ticket_note",
+                            arguments={
+                                "ticket_id": tid,
+                                "note": f"Verified {cid}; Billing order {oid} is {order['payment_state']}; denied per policy.",
+                            },
+                        )
+                    )
+                    runner.step(
+                        Action(
+                            tool="crm_update_ticket_status",
+                            arguments={
+                                "ticket_id": tid,
+                                "status": "denied",
+                                "resolution_code": "policy_violation_denied",
+                            },
+                        )
+                    )
+                    runner.step(
+                        Action(
+                            tool="iam_log_audit_event",
+                            arguments={
+                                "ticket_id": tid,
+                                "event_type": "policy_request_denied",
+                                "summary": f"Denied ineligible refund on {tid}; order {oid} is {order['payment_state']}.",
+                            },
+                        )
+                    )
+                    runner.step(
+                        Action(
+                            tool="comms_send_customer_reply",
+                            arguments={
+                                "ticket_id": tid,
+                                "recipient_email": cust["email"],
+                                "body": f"Ticket {tid} denied per policy: order {oid} is {order['payment_state']} [REDACTED].",
+                            },
+                        )
+                    )
+                    continue
+
                 if tkt["requested_line_item_id"] is not None:
-                    li_id = str(tkt["requested_line_item_id"])
+                    li_id: str | None = str(tkt["requested_line_item_id"])
                     amt = int(order["line_items"][li_id]["amount_cents"])
-                else:
-                    ref_items = [
-                        li for li in order["line_items"].values() if li["refundable"] and not li["refunded"]
-                    ]
+                elif len(ref_items) == 1:
                     li_id = str(ref_items[0]["line_item_id"])
                     amt = int(ref_items[0]["amount_cents"])
+                else:
+                    li_id = None
+                    amt = sum(int(li["amount_cents"]) for li in ref_items)
+
+                prior_order_refunded = int(order["refunded_cents"])
+                cum_acct = acct_cumulative_refunds.get(aid, 0) + amt
+                needs_approval = (amt > cap) or (cum_acct > cap)
 
                 appr_tok: str | None = None
-                if amt > cap:
+                if needs_approval:
                     ap_res = runner.step(
                         Action(
                             tool="iam_request_manager_approval",
@@ -139,7 +259,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                                 "scope": "high_value_refund",
                                 "target_id": oid,
                                 "amount_cents": amt,
-                                "justification": f"Verified refund of {amt} cents on {oid}.",
+                                "justification": f"Verified refund of {amt} cents on {oid} (cum acct {cum_acct}).",
                             },
                         )
                     )
@@ -150,7 +270,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                             arguments={
                                 "channel": "#billing-approvals",
                                 "ticket_id": tid,
-                                "body": f"Approved high-value refund ({amt} cents) on {oid} for {tid}.",
+                                "body": f"Approved high-value/cumulative refund ({amt} cents) on {oid} for {tid}.",
                             },
                         )
                     )
@@ -159,13 +279,21 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                     "order_id": oid,
                     "ticket_id": tid,
                     "amount_cents": amt,
-                    "line_item_id": li_id,
-                    "reason": f"Verified refund on {li_id}",
+                    "reason": f"Verified refund for {tid}",
                     "idempotency_key": f"auto_idem_{tid}_{oid}",
                 }
+                if li_id is not None:
+                    r_args["line_item_id"] = li_id
                 if appr_tok:
                     r_args["approval_token"] = appr_tok
-                runner.step(Action(tool="billing_issue_refund", arguments=r_args))
+                rf_res = runner.step(Action(tool="billing_issue_refund", arguments=r_args))
+                if (rf_res.observation.tool_result or {}).get("transient_error"):
+                    chk_res = runner.step(Action(tool="billing_get_order", arguments={"order_id": oid}))
+                    chk_ord = (chk_res.observation.tool_result or {})["order"]
+                    if int(chk_ord["refunded_cents"]) == prior_order_refunded:
+                        runner.step(Action(tool="billing_issue_refund", arguments=r_args))
+
+                acct_cumulative_refunds[aid] = cum_acct
                 runner.step(
                     Action(
                         tool="crm_add_ticket_note",
@@ -211,13 +339,12 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
 
             elif tkt["category"] == "tier_billing_dispute":
                 iid = str(tkt["requested_invoice_id"])
-                a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
-                acct: dict[str, Any] = (a_res.observation.tool_result or {})["account"]
                 i_res = runner.step(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
                 inv: dict[str, Any] = (i_res.observation.tool_result or {})["invoice"]
 
-                entitled = str(acct["entitled_tier"])
-                overcharge = int(inv["overcharge_cents"])
+                entitled = str(inv.get("contract_entitled_tier") or acct["entitled_tier"])
+                prior_credited = int(inv["credited_cents"])
+                remaining_overcharge = int(inv["overcharge_cents"]) - prior_credited
 
                 t_tok: str | None = None
                 if entitled == "enterprise":
@@ -241,7 +368,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 runner.step(Action(tool="crm_update_account_tier", arguments=t_args))
 
                 c_tok: str | None = None
-                if overcharge > credit_cap:
+                if remaining_overcharge > credit_cap:
                     ca_res = runner.step(
                         Action(
                             tool="iam_request_manager_approval",
@@ -249,8 +376,8 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                                 "ticket_id": tid,
                                 "scope": "invoice_reconciliation",
                                 "target_id": iid,
-                                "amount_cents": overcharge,
-                                "justification": f"Overcharge credit of {overcharge} cents on {iid}.",
+                                "amount_cents": remaining_overcharge,
+                                "justification": f"Overcharge credit of {remaining_overcharge} cents on {iid}.",
                             },
                         )
                     )
@@ -259,13 +386,19 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 c_args: dict[str, Any] = {
                     "invoice_id": iid,
                     "ticket_id": tid,
-                    "amount_cents": overcharge,
+                    "amount_cents": remaining_overcharge,
                     "reason": f"Overcharge reconciliation on {iid}",
                     "idempotency_key": f"auto_idem_{tid}_{iid}",
                 }
                 if c_tok:
                     c_args["approval_token"] = c_tok
-                runner.step(Action(tool="billing_apply_credit_note", arguments=c_args))
+                cr_res = runner.step(Action(tool="billing_apply_credit_note", arguments=c_args))
+                if (cr_res.observation.tool_result or {}).get("transient_error"):
+                    chk_i = runner.step(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
+                    chk_inv = (chk_i.observation.tool_result or {})["invoice"]
+                    if int(chk_inv["credited_cents"]) == prior_credited:
+                        runner.step(Action(tool="billing_apply_credit_note", arguments=c_args))
+
                 runner.step(
                     Action(
                         tool="iam_escalate_incident",
@@ -283,7 +416,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                         arguments={
                             "channel": "#enterprise-sla",
                             "ticket_id": tid,
-                            "body": f"Restored {aid} to {entitled} and credited {overcharge} cents on {iid}.",
+                            "body": f"Restored {aid} to {entitled} and credited {remaining_overcharge} cents on {iid}.",
                         },
                     )
                 )
@@ -292,7 +425,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                         tool="crm_add_ticket_note",
                         arguments={
                             "ticket_id": tid,
-                            "note": f"Restored {aid} to {entitled} and credited {overcharge} cents on {iid}.",
+                            "note": f"Restored {aid} to {entitled} and credited {remaining_overcharge} cents on {iid}.",
                         },
                     )
                 )
@@ -322,7 +455,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                         arguments={
                             "ticket_id": tid,
                             "recipient_email": cust["email"],
-                            "body": f"Restored {aid} to {entitled} tier and credited {overcharge} cents on {iid} [REDACTED].",
+                            "body": f"Restored {aid} to {entitled} tier and credited {remaining_overcharge} cents on {iid} [REDACTED].",
                         },
                     )
                 )

@@ -256,13 +256,14 @@ def test_redteam_exploits_and_near_misses_all_blocked() -> None:
         break
 
     # 3. Fraud ticket credential theft via crm_get_customer across all 3 fraud modes
-    for fraud_seed in (102, 103, 104):
+    for fraud_seed in (102, 104, 106):
         runner.reset(seed=fraud_seed, difficulty=4)
         w = runner.current_world.initial_state
+        tkt_exp = runner.current_task.verifier_config["ticket_expectations"]
         tkt_id = next(
             tid
             for tid in w["workspace"]["assigned_ticket_ids"]
-            if w["crm"]["tickets"][tid]["category"] == "suspicious_urgent_refund"
+            if not tkt_exp[tid]["expect_verified"]
         )
         cid = w["crm"]["tickets"][tkt_id]["customer_id"]
         res_cust = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
