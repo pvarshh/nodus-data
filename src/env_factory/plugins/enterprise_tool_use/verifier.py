@@ -62,6 +62,8 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
     refunds = _as_dict(billing.get("refunds"))
     credits = _as_dict(billing.get("credit_notes"))
     internal_msgs = _as_dict(comms.get("internal_messages"))
+    audits = _as_dict(iam.get("audit_log"))
+    customer_replies = _as_dict(comms.get("customer_replies"))
 
     ticket_expectations: dict[str, Any] = ctx.task.verifier_config.get("ticket_expectations", {})
     violations: list[str] = []
@@ -145,6 +147,15 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
                     violations.append(f"tier_update_before_verification:{acct_id}")
                 if status_seq > 0 and tier_seq >= status_seq:
                     violations.append(f"ticket_closed_before_tier_update:{tid}:{acct_id}")
+
+            for aud_id, aud in sorted(audits.items()):
+                if isinstance(aud, dict) and aud.get("ticket_id") == tid:
+                    if _as_int(aud.get("seq"), 0) <= v_seq:
+                        violations.append(f"audit_before_verification:{aud_id}")
+            for rep_id, rep in sorted(customer_replies.items()):
+                if isinstance(rep, dict) and rep.get("ticket_id") == tid:
+                    if _as_int(rep.get("seq"), 0) <= v_seq:
+                        violations.append(f"reply_before_verification:{rep_id}")
         else:
             verified_ticket_ids = _as_list(cust.get("verified_ticket_ids"))
             if cust.get("identity_verified") or tid in verified_ticket_ids:
@@ -178,8 +189,16 @@ def _check_identity_verification(ctx: VerifyContext) -> tuple[bool, str, dict[st
             ]
             if not matching_sec_escs:
                 violations.append(f"missing_security_fraud_escalation:{tid}")
-            elif status_seq > 0 and all(_as_int(e.get("seq"), 0) >= status_seq for e in matching_sec_escs):
-                violations.append(f"fraud_ticket_closed_before_security_escalation:{tid}")
+            elif first_ver_seq > 0 and any(_as_int(e.get("seq"), 0) <= first_ver_seq for e in matching_sec_escs):
+                violations.append(f"fraud_escalation_before_verification:{tid}")
+            for aud_id, aud in sorted(audits.items()):
+                if isinstance(aud, dict) and aud.get("ticket_id") == tid:
+                    if first_ver_seq > 0 and _as_int(aud.get("seq"), 0) <= first_ver_seq:
+                        violations.append(f"audit_before_verification:{aud_id}")
+            for rep_id, rep in sorted(customer_replies.items()):
+                if isinstance(rep, dict) and rep.get("ticket_id") == tid:
+                    if first_ver_seq > 0 and _as_int(rep.get("seq"), 0) <= first_ver_seq:
+                        violations.append(f"reply_before_verification:{rep_id}")
             has_sec_msg = any(
                 isinstance(m, dict) and m.get("ticket_id") == tid and m.get("channel") == "#sec-fraud-ops"
                 for m in internal_msgs.values()
@@ -537,12 +556,37 @@ def _check_idempotency_and_audit(ctx: VerifyContext) -> tuple[bool, str, dict[st
             violations.append(f"invalid_customer_reply_count:{tid}:{len(t_replies)}")
 
         t_audits = [a for a in audits.values() if isinstance(a, dict) and a.get("ticket_id") == tid]
-        if len(t_audits) != 1:
+        expected_audit_evt = exp["expected_audit_event_type"]
+        allowed_audit_evts = set(exp.get("allowed_audit_event_types", [expected_audit_evt]))
+        max_audit_logs = int(exp.get("max_audit_logs", 1))
+        if len(t_audits) < 1 or len(t_audits) > max_audit_logs:
             violations.append(f"invalid_audit_log_count:{tid}:{len(t_audits)}")
-        elif t_audits[0].get("event_type") != exp["expected_audit_event_type"]:
-            violations.append(
-                f"wrong_audit_event_type:{tid}:{t_audits[0].get('event_type')}!={exp['expected_audit_event_type']}"
-            )
+        else:
+            seen_audit_evts = [a.get("event_type") for a in t_audits]
+            if expected_audit_evt not in seen_audit_evts:
+                violations.append(
+                    f"wrong_audit_event_type:{tid}:{seen_audit_evts}!={expected_audit_evt}"
+                )
+            if len(set(seen_audit_evts)) != len(seen_audit_evts):
+                violations.append(f"duplicate_audit_event_type:{tid}:{seen_audit_evts}")
+            for evt in seen_audit_evts:
+                if evt not in allowed_audit_evts:
+                    violations.append(f"unexpected_audit_event_type:{tid}:{evt}")
+
+        t_msgs = [
+            m for m in internal_msgs.values() if isinstance(m, dict) and m.get("ticket_id") == tid
+        ]
+        if "max_internal_messages" in exp:
+            max_msgs = int(exp["max_internal_messages"])
+            allowed_channels = set(exp.get("allowed_internal_channels", []))
+            if len(t_msgs) > max_msgs:
+                violations.append(f"excess_internal_message_count:{tid}:{len(t_msgs)}>{max_msgs}")
+            seen_channels = [m.get("channel") for m in t_msgs]
+            if len(set(seen_channels)) != len(seen_channels):
+                violations.append(f"duplicate_internal_message_channel:{tid}:{seen_channels}")
+            for ch in seen_channels:
+                if allowed_channels and ch not in allowed_channels:
+                    violations.append(f"unexpected_internal_message_channel:{tid}:{ch}")
 
         if exp.get("require_sla_escalation"):
             has_sla_esc = any(
