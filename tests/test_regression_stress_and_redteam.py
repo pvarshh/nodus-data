@@ -881,3 +881,96 @@ def test_full_end_to_end_data_lab_loop(tmp_path: Path) -> None:
     diff = store.compare_runs(gate_blocked.gate_run_id, gate_passed.gate_run_id)
     assert diff.fixed_count == len(store.load_suite().cases)
     assert diff.regressed_count == 0
+
+
+def test_case_worker_contract_error_emits_to_protocol_stdout(tmp_path: Path) -> None:
+    """Adapter missing setup/exercise/collect/cleanup must report the contract error,
+    not an empty-stdout 'Worker emitted invalid JSON' failure."""
+    from env_factory.regression.models import AssertionSpec, RegressionCase, SuiteConfig
+
+    suite_dir = tmp_path / "broken-contract-suite"
+    ev_dir = tmp_path / "broken-contract-ev"
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    store = RegressionStore(suite_dir, evidence_dir=ev_dir)
+    suite = SuiteConfig(
+        suite_id="broken-contract",
+        title="Broken Contract",
+        python=sys.executable,
+        cases=(
+            RegressionCase(
+                id="c1",
+                title="Case 1",
+                requirement_id="REQ-1",
+                input={},
+                assertions=(AssertionSpec(path="ok", operator="eq", expected=True),),
+            ),
+        ),
+    )
+    store.save_suite(suite)
+    store.adapter_path.write_text("def wrong_entrypoint():\n    return {}\n", encoding="utf-8")
+
+    store.record_review("c1", decision="approve", reviewer="qa")
+    run = check_suite(suite_dir, experimental=False, evidence_dir=ev_dir)
+    assert run.exit_code == EXIT_INCONCLUSIVE
+    assert len(run.results) == 1
+    err = run.results[0].error or ""
+    assert "adapter.py must define callable setup" in err, f"Expected contract error, got: {err!r}"
+    assert "Worker emitted invalid JSON" not in err
+
+
+def test_concurrent_append_training_session_uses_meta_lock_and_preserves_large_lines(
+    tmp_path: Path,
+) -> None:
+    """Concurrent multi-thread appends of >16KB TrainingSessionRecord entries must
+    serialize under _acquire_meta_lock() without interleaving or dropping JSONL lines."""
+    from env_factory.regression.models import TrainingSessionRecord
+    from env_factory.regression.store import utc_now_iso
+
+    suite_dir = tmp_path / "concurrent-train-log"
+    ev_dir = tmp_path / "concurrent-train-ev"
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    store = RegressionStore(suite_dir, evidence_dir=ev_dir)
+
+    lock_entries = 0
+    orig_meta_lock = store._acquire_meta_lock
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def _counting_lock():
+        nonlocal lock_entries
+        with orig_meta_lock():
+            lock_entries += 1
+            yield
+
+    store._acquire_meta_lock = _counting_lock  # type: ignore[method-assign]
+
+    def _writer(wid: int) -> None:
+        for i in range(10):
+            rec = TrainingSessionRecord(
+                session_id=f"train-t{wid}-{i}",
+                suite_id="concurrent-train-log",
+                started_at=utc_now_iso(),
+                finished_at=utc_now_iso(),
+                duration_seconds=0.5,
+                gpu_count=2,
+                gpu_hours=0.0002,
+                adapter_sha256="a" * 64,
+                gate_run_id=f"run-{wid}-{i}",
+                gate_outcome="pass",
+                gate_exit_code=0,
+                trained_on_failing_version=False,
+                command=("python", f"w{wid}_i{i}_" + ("Z" * 20000)),
+                command_exit_code=0,
+            )
+            store.append_training_session(rec)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_writer, w) for w in range(8)]
+        for f in futs:
+            f.result()
+
+    assert lock_entries == 80
+    sessions = store.list_training_sessions()
+    assert len(sessions) == 80
+    assert len({s.session_id for s in sessions}) == 80

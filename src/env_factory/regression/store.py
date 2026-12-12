@@ -431,10 +431,11 @@ class RegressionStore:
         return runs
 
     def append_training_session(self, record: TrainingSessionRecord) -> None:
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        with self.training_log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record.model_dump(mode="json"), sort_keys=True) + "\n")
-            fh.flush()
+        with self._acquire_meta_lock():
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            with self.training_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record.model_dump(mode="json"), sort_keys=True) + "\n")
+                fh.flush()
 
     def list_training_sessions(self) -> list[TrainingSessionRecord]:
         if not self.training_log_path.is_file():

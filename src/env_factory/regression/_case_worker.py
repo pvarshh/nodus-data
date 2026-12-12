@@ -61,8 +61,7 @@ def main() -> int:
                 "phase": "contract",
                 "error": f"adapter.py must define callable {fn_name}(...)",
             }
-            sys.stdout.write(json.dumps(out, allow_nan=False))
-            return 0
+            return _emit(out)
 
     context: Any = None
     observation: Any = None
