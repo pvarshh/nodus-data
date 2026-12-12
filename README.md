@@ -7,8 +7,9 @@ Domain-agnostic synthetic RL environment factory built for fast, modular vertica
 ```bash
 .venv/bin/pytest -v
 .venv/bin/python -m env_factory list
-.venv/bin/python -m env_factory smoke ledger_ops --seed 42 --difficulty 3
-.venv/bin/python -m env_factory gate ledger_ops --difficulty 3 --simulate-baseline-prob 0.25
+.venv/bin/python -m env_factory smoke enterprise_tool_use --seed 42 --difficulty 3
+.venv/bin/python -m env_factory gate enterprise_tool_use --difficulty 2
+.venv/bin/python -m env_factory pipeline enterprise_tool_use --output-dir ./deliverables/enterprise_tool_use
 ```
 
 ### Reviewed Regression Suites, Grader Audits & Local Workspace
@@ -28,6 +29,7 @@ Domain-agnostic synthetic RL environment factory built for fast, modular vertica
 
 # 3. Deterministic 20-pattern reward-hacking suggester, grader audits, stack comparisons & local UI
 .venv/bin/python -m env_factory regression suggest ./suite
+.venv/bin/python -m env_factory regression audit-grader --plugin enterprise_tool_use
 .venv/bin/python -m env_factory regression audit-grader --demo answer-buggy
 .venv/bin/python -m env_factory regression audit-grader --demo coding-buggy
 .venv/bin/python -m env_factory regression compare-stacks --demo cpu-ok
@@ -36,7 +38,7 @@ Domain-agnostic synthetic RL environment factory built for fast, modular vertica
 
 ## Architecture Overview
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full open-source framework selection, paper primitive mapping, and Day 3-4 (`enterprise_tool_use`) + Day 5 (`infra_sre`) plugin integration specs.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the open-source framework selection and paper primitive mapping, and [docs/VERTICAL_PLUGIN_ONBOARDING.md](docs/VERTICAL_PLUGIN_ONBOARDING.md) for the plug-and-play vertical plugin onboarding contract.
 
 ## Core Modules
 
@@ -45,4 +47,6 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full open-source framework select
 - `src/env_factory/quality_gate/`: `QualityGate` pipeline (AST static audit, EvoEnv L1-L5 determinism & variation checks, Harbor-style multi-run oracle solvability & verifier idempotency, information-barrier leak check, anti-reward-hacking probe suite, and SETA-Evol unbiased `pass@k` difficulty calibration targeting the 10-40% RL sweet spot).
 - `src/env_factory/regression/`: Reviewed deterministic regression suites (SHA-256 hash-bound approvals, zero-`eval` declarative assertions, fresh per-case subprocess execution on frozen adapter copies, CI exit codes `0/2/3/4/130`, 20-pattern reward-hacking suggester, native `VerticalPlugin`/HTTP/Command/Harbor connectors, answer & `solve(input)` coding-task grader audits, paired stack comparisons, training-gate accounting, and local FastAPI loopback workspace at `/status`, `/tests`, `/graders`, `/comparisons`).
 - `src/env_factory/adapters/`: Native adapters for Farama Gymnasium, Model Context Protocol (`mcp.types.Tool` / `CallToolResult`), OpenEnv FastAPI HTTP/MCP server, SkyRL (`BaseTextEnv`), Prime Intellect Verifiers (Taskset + Rubric), veRL / TRL GRPO group batch export, and Harbor / Terminal-Bench task bundles.
-- `src/env_factory/plugins/ledger_ops/`: Reference smoke vertical plugin proving the full loop end to end.
+- `src/env_factory/pipeline/`: End-to-end `run_deliverable_pipeline()` turning any `VerticalPlugin` into split-isolated `train/val/test` JSONL datasets, SFT/DPO/GRPO trajectories, Touchstone SHA-256 regression locks + grader audits, and verified OpenEnv/MCP/Gymnasium/Verifiers/Harbor bundles.
+- `src/env_factory/plugins/enterprise_tool_use/`: Production multi-app enterprise tool-use vertical covering CRM/Support Tickets, Billing/Orders/Refunds, IAM/RBAC Approvals & Escalations, and Slack/Email Comms across `easy`, `medium`, `hard`, and `adversarial` tiers.
+- `src/env_factory/plugins/ledger_ops/`: Reference smoke vertical plugin proving the minimal 5-hook contract.

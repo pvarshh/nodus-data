@@ -38,7 +38,7 @@ from env_factory.core import (
     WorldInstance,
     WorldSpec,
 )
-from env_factory.plugins import LedgerOpsPlugin
+from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin
 from env_factory.quality_gate import (
     CalibratedBaselinePolicy,
     DifficultyCalibration,
@@ -70,6 +70,7 @@ from env_factory.regression import (
     TrainingSessionRecord,
     audit_answer_grader,
     audit_coding_task_grader,
+    audit_plugin_verifier,
     build_demo_coding_task_spec,
     build_demo_cpu_comparison_manifest,
     check_suite,
@@ -110,6 +111,11 @@ if TYPE_CHECKING:
         create_openenv_environment_factory,
         export_harbor_bundle,
     )
+    from env_factory.pipeline import (
+        DeliverablePipelineConfig,
+        DeliverableScorecard,
+        run_deliverable_pipeline,
+    )
     from env_factory.regression.server import create_regression_app
 
 _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
@@ -127,8 +133,11 @@ _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
         "env_factory.adapters.openenv_adapter",
         "create_openenv_environment_factory",
     ),
+    "DeliverablePipelineConfig": ("env_factory.pipeline.deliverable", "DeliverablePipelineConfig"),
+    "DeliverableScorecard": ("env_factory.pipeline.deliverable", "DeliverableScorecard"),
     "create_regression_app": ("env_factory.regression.server", "create_regression_app"),
     "export_harbor_bundle": ("env_factory.adapters.harbor_export", "export_harbor_bundle"),
+    "run_deliverable_pipeline": ("env_factory.pipeline.deliverable", "run_deliverable_pipeline"),
 }
 
 __all__ = [
@@ -143,10 +152,13 @@ __all__ = [
     "CodingTaskAuditSpec",
     "CodingTaskCase",
     "CompositeVerifier",
+    "DeliverablePipelineConfig",
+    "DeliverableScorecard",
     "DeterministicCheck",
     "DifficultyCalibration",
     "DifficultyTier",
     "EnvBackend",
+    "EnterpriseToolUsePlugin",
     "EnvRunner",
     "EpisodeTrace",
     "GRPOBatchExporter",
@@ -205,6 +217,7 @@ __all__ = [
     "WorldSpec",
     "audit_answer_grader",
     "audit_coding_task_grader",
+    "audit_plugin_verifier",
     "audit_verifier_object",
     "audit_verifier_source",
     "build_demo_coding_task_spec",
@@ -223,6 +236,7 @@ __all__ = [
     "generate_from_json",
     "generate_starter_cases",
     "init_suite",
+    "run_deliverable_pipeline",
     "run_stack_comparison",
     "run_training_gate",
     "suggest_cases_for_suite",
