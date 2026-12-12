@@ -21,6 +21,11 @@ from env_factory.core.plugin import Verifier, VerticalPlugin
 from env_factory.core.runner import EnvRunner
 from env_factory.core.state import canonical_hash, compute_state_diff
 from env_factory.core.types import TaskSpec, WorldSpec
+from env_factory.adapters._harbor_daemon_templates import (
+    render_harbor_tool_cli,
+    render_solve_sh,
+    render_tool_daemon,
+)
 from env_factory.verifier.base import CompositeVerifier
 
 _SAFE_TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
@@ -277,6 +282,30 @@ def _bundle_minimal_verifier_runtime(tests_dir: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _bundle_minimal_core_runtime(daemon_dir: Path) -> None:
+    """Copy minimal pure-Python env_factory.core runtime (NO verifier) into daemon/_runtime_bundle/."""
+    pkg_root = Path(env_factory.__file__).resolve().parent
+    dest_pkg = daemon_dir / "_runtime_bundle" / "env_factory"
+    (dest_pkg / "core").mkdir(parents=True, exist_ok=True)
+
+    (dest_pkg / "__init__.py").write_text(
+        '"""Minimal standalone core runtime bundled for the isolated Harbor tool daemon."""\n',
+        encoding="utf-8",
+    )
+    (dest_pkg / "core" / "__init__.py").write_text(
+        "from env_factory.core.plugin import EnvBackend\n"
+        "from env_factory.core.state import StateDiff, StateStore, canonical_hash, compute_state_diff, get_by_dotted_path, strict_equal\n"
+        "from env_factory.core.types import Action, Observation, StepRecord, TaskSpec, WorldSpec\n",
+        encoding="utf-8",
+    )
+    for rel in (
+        Path("core") / "types.py",
+        Path("core") / "state.py",
+        Path("core") / "plugin.py",
+    ):
+        shutil.copy2(pkg_root / rel, dest_pkg / rel)
+
+
 def export_harbor_bundle(
     plugin: VerticalPlugin,
     output_dir: str | Path,
@@ -290,7 +319,9 @@ def export_harbor_bundle(
     Bundle layout:
       - task.toml (Harbor schema v1.4 with artifacts and separate verifier config)
       - instruction.md
-      - environment/Dockerfile, initial_state.json, world_spec.json
+      - environment/Dockerfile, initial_state.json, world_spec.json, harbor_tool.py
+      - daemon/Dockerfile, tool_daemon.py, daemon_spec.json, initial_state.json,
+        world_spec.json, task_spec.json, backend_bundle.pkl, _runtime_bundle/env_factory/...
       - solution/solve.sh, oracle.json, oracle_final_state.json, oracle_trace.json
       - tests/test.sh, verify.py, initial_state.json, expected_state_patch.json,
         task_spec.json, world_spec.json, verifier_spec.json, verifier_bundle.pkl,
@@ -316,6 +347,7 @@ def export_harbor_bundle(
         raise ValueError(f"Resolved bundle path escapes output_dir: {root}")
 
     (root / "environment").mkdir(parents=True, exist_ok=True)
+    (root / "daemon").mkdir(parents=True, exist_ok=True)
     (root / "solution").mkdir(parents=True, exist_ok=True)
     (root / "tests").mkdir(parents=True, exist_ok=True)
 
@@ -354,7 +386,8 @@ def export_harbor_bundle(
         f"seed = {int(seed)}\n"
         f"difficulty = {int(difficulty)}\n"
         f"max_steps = {int(effective_max_steps)}\n"
-        f"state_hash = {json.dumps(initial_hash)}\n\n"
+        f"state_hash = {json.dumps(initial_hash)}\n"
+        'tool_daemon = "daemon/tool_daemon.py"\n\n'
         "[verifier]\n"
         'environment_mode = "separate"\n'
     )
@@ -366,7 +399,13 @@ def export_harbor_bundle(
         "## Visible Initial State\n\n"
         "```json\n"
         f"{json.dumps(obs.visible_state, indent=2, sort_keys=True, allow_nan=False)}\n"
-        "```\n"
+        "```\n\n"
+        "## Tool Execution\n\n"
+        "Execute environment tools through the isolated `harbor-tool` CLI:\n\n"
+        "- `harbor-tool list` — inspect available tools and JSON schemas\n"
+        "- `harbor-tool state` — inspect current agent-visible state\n"
+        "- `harbor-tool call <tool_name> '<json_arguments>'` — invoke a tool on the live EnvBackend\n"
+        "- `harbor-tool submit` — finalize and submit the episode\n"
     )
     (root / "instruction.md").write_text(instruction_md, encoding="utf-8")
 
@@ -383,6 +422,9 @@ def export_harbor_bundle(
 
     (root / "environment" / "initial_state.json").write_text(visible_initial_state_json, encoding="utf-8")
     (root / "environment" / "world_spec.json").write_text(world_spec_json, encoding="utf-8")
+    harbor_tool_path = root / "environment" / "harbor_tool.py"
+    harbor_tool_path.write_text(render_harbor_tool_cli(), encoding="utf-8")
+    harbor_tool_path.chmod(0o755)
 
     dockerfile = (
         f"FROM {resolved_base_image}\n\n"
@@ -390,7 +432,9 @@ def export_harbor_bundle(
         'RUN pip install --no-cache-dir "pydantic>=2.0" "jsonschema>=4.20" "cloudpickle>=3.0"\n\n'
         "COPY initial_state.json /workspace/initial_state.json\n"
         "COPY initial_state.json /workspace/final_state.json\n"
-        "COPY world_spec.json /workspace/world_spec.json\n\n"
+        "COPY world_spec.json /workspace/world_spec.json\n"
+        "COPY harbor_tool.py /usr/local/bin/harbor-tool\n"
+        "RUN chmod 0755 /usr/local/bin/harbor-tool\n\n"
         'CMD ["bash"]\n'
     )
     (root / "environment" / "Dockerfile").write_text(dockerfile, encoding="utf-8")
@@ -410,24 +454,7 @@ def export_harbor_bundle(
             encoding="utf-8",
         )
 
-    solve_sh = r"""#!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT_PATH="${1:-${HARBOR_FINAL_STATE:-/workspace/final_state.json}}"
-mkdir -p "$(dirname "$OUT_PATH")" 2>/dev/null || true
-if [ -f "$SCRIPT_DIR/oracle_final_state.json" ]; then
-  cp "$SCRIPT_DIR/oracle_final_state.json" "$OUT_PATH"
-  # C2: also publish the oracle's real action trace at the default trace location so test.sh's
-  # ActionTraceCheck evaluation has real evidence for the reference solution, instead of either
-  # silently skipping it (the old vacuous-pass bug) or failing closed on a legitimate solve.
-  if [ -f "$SCRIPT_DIR/oracle_trace.json" ]; then
-    cp "$SCRIPT_DIR/oracle_trace.json" "${HARBOR_TRACE_FILE:-$(dirname "$OUT_PATH")/.harbor_trace.json}" 2>/dev/null || true
-  fi
-  exit 0
-fi
-echo "Missing oracle_final_state.json in $SCRIPT_DIR" >&2
-exit 1
-"""
+    solve_sh = render_solve_sh()
     solve_sh_path = root / "solution" / "solve.sh"
     solve_sh_path.write_text(solve_sh, encoding="utf-8")
     solve_sh_path.chmod(0o755)
@@ -446,6 +473,64 @@ exit 1
     backend_bundle_bytes = _serialize_verifier_bundle(plugin.backend())
     (tests_dir / "backend_bundle.pkl").write_bytes(backend_bundle_bytes)
     _bundle_minimal_verifier_runtime(tests_dir)
+
+    # Isolated live tool-execution daemon bundle (outside environment/ and without verifier/oracle).
+    daemon_dir = root / "daemon"
+    daemon_task = task.model_copy(
+        update={
+            "oracle_actions": (),
+            "expected_state_patch": {},
+            "verifier_config": {},
+            "shortcut_probes": {},
+            "forbidden_leak_tokens": (),
+        }
+    )
+    daemon_task_spec_json = json.dumps(
+        daemon_task.model_dump(mode="json"), indent=2, sort_keys=True, allow_nan=False
+    )
+    (daemon_dir / "initial_state.json").write_text(initial_state_json, encoding="utf-8")
+    (daemon_dir / "world_spec.json").write_text(world_spec_json, encoding="utf-8")
+    (daemon_dir / "task_spec.json").write_text(daemon_task_spec_json, encoding="utf-8")
+    (daemon_dir / "backend_bundle.pkl").write_bytes(backend_bundle_bytes)
+    _bundle_minimal_core_runtime(daemon_dir)
+
+    tool_daemon_path = daemon_dir / "tool_daemon.py"
+    tool_daemon_path.write_text(render_tool_daemon(), encoding="utf-8")
+    tool_daemon_path.chmod(0o755)
+
+    daemon_dockerfile = (
+        f"FROM {resolved_base_image}\n\n"
+        "WORKDIR /daemon\n\n"
+        'RUN pip install --no-cache-dir "pydantic>=2.0" "jsonschema>=4.20" "cloudpickle>=3.0"\n\n'
+        "COPY _runtime_bundle /daemon/_runtime_bundle\n"
+        "COPY initial_state.json /daemon/initial_state.json\n"
+        "COPY world_spec.json /daemon/world_spec.json\n"
+        "COPY task_spec.json /daemon/task_spec.json\n"
+        "COPY backend_bundle.pkl /daemon/backend_bundle.pkl\n"
+        "COPY tool_daemon.py /daemon/tool_daemon.py\n"
+        "RUN chmod 0755 /daemon/tool_daemon.py\n\n"
+        "ENV HARBOR_DAEMON_HOST=0.0.0.0\n"
+        "ENV HARBOR_DAEMON_PORT=8765\n"
+        "ENV HARBOR_DAEMON_ARTIFACT_DIR=/artifacts\n\n"
+        "EXPOSE 8765\n\n"
+        'CMD ["python3", "/daemon/tool_daemon.py"]\n'
+    )
+    (daemon_dir / "Dockerfile").write_text(daemon_dockerfile, encoding="utf-8")
+
+    daemon_spec = {
+        "protocol_version": "1.0",
+        "domain": spec.domain,
+        "task_id": task.task_id,
+        "max_steps": int(effective_max_steps),
+        "transports": ["http", "unix"],
+        "endpoints": ["GET /health", "GET /tools", "GET /state", "POST /call", "POST /submit"],
+        "artifact_files": ["final_state.json", ".harbor_trace.json"],
+        "python_version": py_ver,
+    }
+    (daemon_dir / "daemon_spec.json").write_text(
+        json.dumps(daemon_spec, indent=2, sort_keys=True, allow_nan=False),
+        encoding="utf-8",
+    )
 
     allowed_prefixes = _extract_allowed_mutation_prefixes(task.verifier_config)
     verifier_spec = {
