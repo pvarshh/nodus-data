@@ -16,6 +16,7 @@ from env_factory.core.runner import EnvRunner
 from env_factory.plugins.enterprise_tool_use import EnterpriseToolUsePlugin
 from env_factory.plugins.ledger_ops import LedgerOpsPlugin
 from env_factory.plugins.prod_incident_response import ProdIncidentResponsePlugin
+from env_factory.plugins.treasury_clearing_ops import TreasuryClearingOpsPlugin
 from env_factory.quality_gate import CalibratedBaselinePolicy, QualityGate, QualityGateConfig
 from env_factory.regression import (
     EXIT_CONFIG_ERROR,
@@ -70,6 +71,7 @@ def default_registry() -> PluginRegistry:
     reg.register(LedgerOpsPlugin())
     reg.register(EnterpriseToolUsePlugin())
     reg.register(ProdIncidentResponsePlugin())
+    reg.register(TreasuryClearingOpsPlugin())
     try:
         entry_points = importlib.metadata.entry_points(group="env_factory.plugins")
     except Exception:
