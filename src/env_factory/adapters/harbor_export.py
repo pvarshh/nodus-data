@@ -268,6 +268,7 @@ def _bundle_minimal_verifier_runtime(tests_dir: Path) -> None:
         Path("core") / "types.py",
         Path("core") / "state.py",
         Path("core") / "plugin.py",
+        Path("core") / "runner.py",
         Path("verifier") / "base.py",
         Path("verifier") / "checks.py",
     ):
@@ -346,7 +347,7 @@ def export_harbor_bundle(
 
     task_toml = (
         'schema_version = "1.4"\n'
-        'artifacts = ["/workspace/final_state.json"]\n\n'
+        'artifacts = ["/workspace/final_state.json", "/workspace/.harbor_trace.json"]\n\n'
         "[metadata]\n"
         f"task_id = {json.dumps(task.task_id)}\n"
         f"domain = {json.dumps(spec.domain)}\n"
@@ -442,6 +443,8 @@ exit 1
     materialized_verifier = _materialize_verifier_for_task(plugin.verifier(), task, spec)
     verifier_bundle_bytes = _serialize_verifier_bundle(materialized_verifier)
     (tests_dir / "verifier_bundle.pkl").write_bytes(verifier_bundle_bytes)
+    backend_bundle_bytes = _serialize_verifier_bundle(plugin.backend())
+    (tests_dir / "backend_bundle.pkl").write_bytes(backend_bundle_bytes)
     _bundle_minimal_verifier_runtime(tests_dir)
 
     allowed_prefixes = _extract_allowed_mutation_prefixes(task.verifier_config)
@@ -457,6 +460,7 @@ exit 1
         "policies": [p.model_dump(mode="json") for p in spec.policies],
         "expected_final_diff": oracle_expected_diff if not task.expected_state_patch else {},
         "verifier_bundle": "verifier_bundle.pkl",
+        "backend_bundle": "backend_bundle.pkl",
         "verifier_type": type(materialized_verifier).__name__,
         "python_version": py_ver,
     }
@@ -509,6 +513,13 @@ def _resolve_dotted_path(data: dict[str, Any], path: str) -> tuple[bool, Any]:
     def _walk(cur: Any, idx: int) -> tuple[bool, Any]:
         if idx == n:
             return True, cur
+        if isinstance(cur, list):
+            seg = parts[idx]
+            if seg and seg.isascii() and seg.isdigit():
+                li = int(seg)
+                if 0 <= li < len(cur):
+                    return _walk(cur[li], idx + 1)
+            return False, None
         if not isinstance(cur, dict):
             return False, None
         for end in range(n, idx, -1):
@@ -536,6 +547,17 @@ def _changed_leaf_paths(before: Any, after: Any, prefix: str = "") -> set[str]:
                     changed.add(child)
                 else:
                     _walk(a[k], b[k], child)
+            return
+        if isinstance(a, list):
+            if _strict_equal(a, b):
+                return
+            min_len = min(len(a), len(b))
+            for i in range(min_len):
+                child = f"{path}.{i}" if path else str(i)
+                _walk(a[i], b[i], child)
+            for i in range(min_len, max(len(a), len(b))):
+                child = f"{path}.{i}" if path else str(i)
+                changed.add(child)
             return
         if not _strict_equal(a, b):
             changed.add(path or "$")
@@ -687,11 +709,11 @@ def _run_bundled_verifier(
         if trace_errors:
             return False, trace_errors
 
-    # C2: the bundled verifier always runs unmodified, including any action_trace checks. When no
-    # trace file is available, trace_records stays () and ActionTraceCheck naturally reports its
-    # required tools as missing and fails (a hard_constraint in every shipped plugin), closing the
-    # old silent-skip-and-vacuously-pass bypass without requiring a separate forced-failure branch.
+    # C2: the bundled verifier always runs unmodified, including action_trace and budget checks.
     active_verifier = verifier
+    requires_trace = isinstance(verifier, CompositeVerifier) and any(
+        c.category in ("action_trace", "budget") for c in verifier._static_checks
+    )
 
     try:
         result = active_verifier.verify(
@@ -704,8 +726,8 @@ def _run_bundled_verifier(
     except Exception as exc:
         return False, [f"Bundled Python verifier raised {type(exc).__name__}: {exc}"]
 
+    errs: list[str] = []
     if not result.passed:
-        errs: list[str] = []
         for chk in result.checks:
             if not chk.passed:
                 errs.append(
@@ -713,7 +735,74 @@ def _run_bundled_verifier(
                 )
         if not errs:
             errs.append(result.summary or "Bundled verifier returned passed=False.")
+
+    if trace_path is None and requires_trace:
+        errs.append(
+            "Missing action trace (--trace is required when action_trace or budget checks are configured)."
+        )
+
+    if errs:
         return False, errs
+
+    # C2 causal replay check: when a trace is supplied and backend_bundle.pkl is present in tests/,
+    # replay the trace's actions from the trusted ground-truth initial_state through the real
+    # EnvBackend (with JSON Schema validation) to reject forged final_state.json / forged traces.
+    backend_name = vspec.get("backend_bundle", "backend_bundle.pkl")
+    backend_path = tests_dir / str(backend_name)
+    if trace_path is not None and backend_path.exists():
+        try:
+            import copy as _copy
+            import jsonschema as _jsonschema
+            from env_factory.core.state import StateStore as _StateStore
+
+            backend = cloudpickle.loads(backend_path.read_bytes())
+            tool_map = {t.name: t for t in world_spec_obj.tools}
+            store = _StateStore(_copy.deepcopy(initial))
+            effective_max = min(task_obj.max_steps, world_spec_obj.max_steps)
+            if len(trace_records) > effective_max:
+                return False, [f"Step budget exceeded during causal replay: {len(trace_records)} > {effective_max}"]
+            done_seen = False
+            for idx, rec in enumerate(trace_records, start=1):
+                if done_seen:
+                    return False, [f"Trace contains step {idx} after episode already terminated."]
+                act = rec.action
+                is_submit = act.tool == "submit" and "submit" not in tool_map and not act.arguments
+                if not is_submit:
+                    tspec = tool_map.get(act.tool)
+                    if tspec is None:
+                        actual_err = f"Unknown tool '{act.tool}'"
+                        if rec.tool_error is None:
+                            return False, [f"Forged trace at step {idx}: {actual_err}"]
+                        done_seen = idx >= effective_max
+                        continue
+                    v_cls = _jsonschema.validators.validator_for(tspec.input_schema)
+                    schema_err = next(v_cls(tspec.input_schema).iter_errors(act.arguments), None)
+                    if schema_err is not None:
+                        if rec.tool_error is None:
+                            return False, [
+                                f"Forged trace at step {idx}: schema error for '{act.tool}': {schema_err.message}"
+                            ]
+                        done_seen = idx >= effective_max
+                        continue
+                    new_state, _, backend_done, tool_err = backend.execute_tool(
+                        store.read(), act, task_obj
+                    )
+                    if tool_err is not None and rec.tool_error is None:
+                        return False, [
+                            f"Forged trace at step {idx}: backend rejected '{act.tool}' with error: {tool_err}"
+                        ]
+                    store.replace(new_state)
+                    done_seen = bool(backend_done or act.is_terminal) or (idx >= effective_max)
+                else:
+                    done_seen = True
+            replayed_final = store.read()
+            if not _strict_equal(replayed_final, actual):
+                return False, [
+                    "Causal backend replay mismatch: final_state.json does not match deterministic "
+                    "EnvBackend replay of the action trace from ground-truth initial_state."
+                ]
+        except Exception as exc:
+            return False, [f"Causal backend replay raised {type(exc).__name__}: {exc}"]
 
     return True, []
 

@@ -147,6 +147,7 @@ def test_sandboxed_env_runner_full_env_runner_contract() -> None:
 
         with sr.clone() as cloned:
             assert cloned.state == sr.state
+            assert cloned.trace().initial_visible_state == sr.trace().initial_visible_state
             assert len(cloned.trace().steps) == 1
             _, ver = cloned.replay(sr.current_task.oracle_actions[1:])
             assert ver.passed and ver.score == 1.0

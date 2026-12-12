@@ -443,6 +443,36 @@ def main(argv: list[str] | None = None) -> int:
     p_pipe.add_argument("--baseline-rollouts-per-task", type=int, default=4)
     p_pipe.add_argument("--harbor-bundles-per-tier", type=int, default=1)
 
+    p_eval = sub.add_parser(
+        "eval-llm",
+        help="Run a live multi-model tool-calling LLM benchmark against a plugin.",
+    )
+    p_eval.add_argument("domain", default="enterprise_tool_use", nargs="?")
+    p_eval.add_argument(
+        "--models",
+        required=True,
+        help="Comma-separated model specs, e.g. 'openrouter:anthropic/claude-3.5-sonnet,openai:gpt-4o-mini'.",
+    )
+    p_eval.add_argument(
+        "--provider",
+        default="openrouter",
+        choices=["openrouter", "openai", "anthropic", "gemini", "openai_compat"],
+        help="Default provider for model specs without an explicit 'provider:' prefix.",
+    )
+    p_eval.add_argument("--base-url", default=None, help="Optional base URL override (e.g. local OpenAI-compat server).")
+    p_eval.add_argument("--api-key-env", default=None, help="Optional environment variable name holding the API key.")
+    p_eval.add_argument("--tasks-per-tier", type=int, default=4)
+    p_eval.add_argument("--difficulties", default=None, help="Optional comma-separated difficulty ints, e.g. '1,2,3,4'.")
+    p_eval.add_argument("--seed-base", type=int, default=30000)
+    p_eval.add_argument("--max-turns", type=int, default=None)
+    p_eval.add_argument("--temperature", type=float, default=0.0)
+    p_eval.add_argument("--max-tokens", type=int, default=1024)
+    p_eval.add_argument("--timeout-s", type=float, default=60.0)
+    p_eval.add_argument("--max-retries", type=int, default=3)
+    p_eval.add_argument("--concurrency", type=int, default=1)
+    p_eval.add_argument("--output-dir", default=None, help="Optional directory to write scorecard.json, scorecard.md, and episodes.jsonl.")
+    p_eval.add_argument("--markdown", action="store_true", help="Print Markdown scorecard instead of JSON to stdout.")
+
     _add_regression_subparser(sub)
 
     args = parser.parse_args(argv)
@@ -482,6 +512,51 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(scorecard.model_dump(mode="json"), indent=2, sort_keys=True))
         return 0 if scorecard.pipeline_passed else 2
+
+    if args.cmd == "eval-llm":
+        from env_factory.eval import (
+            LLMBenchmarkConfig,
+            parse_model_spec,
+            render_llm_benchmark_markdown,
+            run_llm_benchmark,
+        )
+
+        try:
+            raw_models = [m.strip() for m in str(args.models).split(",") if m.strip()]
+            if not raw_models:
+                raise ValueError("--models must contain at least one model spec.")
+            model_cfgs = [
+                parse_model_spec(
+                    spec_str,
+                    default_provider=args.provider,
+                    base_url=args.base_url,
+                    api_key_env=args.api_key_env,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    timeout_s=args.timeout_s,
+                    max_retries=args.max_retries,
+                )
+                for spec_str in raw_models
+            ]
+            difficulties = None
+            if args.difficulties:
+                difficulties = tuple(int(x.strip()) for x in str(args.difficulties).split(",") if x.strip())
+            cfg = LLMBenchmarkConfig(
+                tasks_per_tier=args.tasks_per_tier,
+                difficulties=difficulties,
+                seed_base=args.seed_base,
+                max_turns=args.max_turns,
+                max_concurrency=args.concurrency,
+            )
+            scorecard = run_llm_benchmark(plugin, model_cfgs, config=cfg, output_dir=args.output_dir)
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 2
+        if args.markdown:
+            print(render_llm_benchmark_markdown(scorecard))
+        else:
+            print(json.dumps(scorecard.model_dump(mode="json"), indent=2, sort_keys=True))
+        return 0
 
     if args.cmd == "smoke":
         try:

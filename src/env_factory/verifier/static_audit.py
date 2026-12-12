@@ -1220,7 +1220,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
             is_wrapped_call = (
                 isinstance(iter_expr, ast.Call)
                 and isinstance(iter_expr.func, ast.Name)
-                and iter_expr.func.id in {"enumerate", "zip", "reversed", "list", "tuple", "sorted"}
+                and iter_expr.func.id in {"enumerate", "zip", "reversed", "list", "tuple"}
                 and len(iter_expr.args) >= 1
                 and _is_set_expr(iter_expr.args[0], set_vars)
             )

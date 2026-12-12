@@ -906,6 +906,7 @@ while True:
                 copy.deepcopy(_runner._task),
                 copy.deepcopy(_runner._initial_state),
                 _runner._initial_state_hash,
+                copy.deepcopy(_runner._initial_visible_state),
                 _runner._store.read() if _runner._store is not None else None,
                 copy.deepcopy(_runner._trace),
                 _runner._step_index,
@@ -921,6 +922,7 @@ while True:
                 t_val,
                 init_s,
                 init_h,
+                init_vis,
                 cur_s,
                 tr_val,
                 s_idx,
@@ -932,6 +934,7 @@ while True:
             _runner._task = copy.deepcopy(t_val)
             _runner._initial_state = copy.deepcopy(init_s)
             _runner._initial_state_hash = init_h
+            _runner._initial_visible_state = copy.deepcopy(init_vis)
             _runner._store = (
                 env_factory.core.state.StateStore(cur_s) if cur_s is not None else None
             )

@@ -1,0 +1,41 @@
+"""Live multi-model LLM benchmark harness for VerticalPlugin environments."""
+
+from env_factory.eval.llm_benchmark import (
+    FAILURE_CATEGORIES,
+    PROVIDER_API_KEY_ENVS,
+    PROVIDER_DEFAULT_BASE_URLS,
+    EpisodeBenchmarkResult,
+    LLMBenchmarkConfig,
+    LLMBenchmarkScorecard,
+    LLMClientError,
+    LLMModelConfig,
+    MissingAPIKeyError,
+    ModelBenchmarkSummary,
+    TierMetrics,
+    classify_failure_taxonomy,
+    parse_model_spec,
+    render_llm_benchmark_markdown,
+    resolve_api_key,
+    run_llm_benchmark,
+    run_llm_episode,
+)
+
+__all__ = [
+    "FAILURE_CATEGORIES",
+    "PROVIDER_API_KEY_ENVS",
+    "PROVIDER_DEFAULT_BASE_URLS",
+    "EpisodeBenchmarkResult",
+    "LLMBenchmarkConfig",
+    "LLMBenchmarkScorecard",
+    "LLMClientError",
+    "LLMModelConfig",
+    "MissingAPIKeyError",
+    "ModelBenchmarkSummary",
+    "TierMetrics",
+    "classify_failure_taxonomy",
+    "parse_model_spec",
+    "render_llm_benchmark_markdown",
+    "resolve_api_key",
+    "run_llm_benchmark",
+    "run_llm_episode",
+]
