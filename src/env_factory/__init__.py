@@ -49,7 +49,7 @@ from env_factory.compiler import (
     compile_environment,
     render_compilation_report_markdown,
 )
-from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin
+from env_factory.plugins import EnterpriseToolUsePlugin, LedgerOpsPlugin, TreasuryClearingOpsPlugin
 from env_factory.quality_gate import (
     CalibratedBaselinePolicy,
     DifficultyCalibration,
@@ -217,6 +217,7 @@ __all__ = [
     "GraderAuditReport",
     "GymnasiumEnvAdapter",
     "LedgerOpsPlugin",
+    "TreasuryClearingOpsPlugin",
     "MCPToolBridge",
     "NoUnintendedMutationCheck",
     "Observation",
