@@ -6,7 +6,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from env_factory.adapters.gymnasium_adapter import GymnasiumEnvAdapter
+    from env_factory.adapters.gymnasium_adapter import GymnasiumEnvAdapter, GymnasiumVerticalPlugin
     from env_factory.adapters.harbor_export import export_harbor_bundle
     from env_factory.adapters.mcp_adapter import MCPToolBridge
     from env_factory.adapters.openenv_adapter import (
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GRPOBatchExporter": ("env_factory.adapters.trainers", "GRPOBatchExporter"),
     "GymnasiumEnvAdapter": ("env_factory.adapters.gymnasium_adapter", "GymnasiumEnvAdapter"),
+    "GymnasiumVerticalPlugin": ("env_factory.adapters.gymnasium_adapter", "GymnasiumVerticalPlugin"),
     "MCPToolBridge": ("env_factory.adapters.mcp_adapter", "MCPToolBridge"),
     "PrimeVerifiersAdapter": ("env_factory.adapters.trainers", "PrimeVerifiersAdapter"),
     "SkyRLTextEnvAdapter": ("env_factory.adapters.trainers", "SkyRLTextEnvAdapter"),
@@ -41,6 +42,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "GRPOBatchExporter",
     "GymnasiumEnvAdapter",
+    "GymnasiumVerticalPlugin",
     "MCPToolBridge",
     "PrimeVerifiersAdapter",
     "SkyRLTextEnvAdapter",
