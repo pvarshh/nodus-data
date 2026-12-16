@@ -579,13 +579,12 @@ class EnterpriseTaskGen(TaskGen):
                 prior_credited = int(inv.get("prior_credited_cents", 0))
                 remaining_overcharge = int(inv["overcharge_cents"]) - prior_credited
 
-                if aid not in seen_accounts and difficulty < 4:
+                if aid not in seen_accounts and not inv.get("contract_entitled_tier"):
                     seen_accounts.add(aid)
                     oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                    required_tools.append("crm_get_account")
                 oracle_actions.append(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
                 required_tools.append("billing_get_invoice")
-                if not inv.get("contract_entitled_tier"):
-                    required_tools.append("crm_get_account")
 
                 _allow(f"crm.accounts.{aid}.tier")
                 _allow(f"crm.accounts.{aid}.sla_hours")

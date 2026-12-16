@@ -79,6 +79,8 @@ jobs:
   harbor-docker:
     name: Harbor Docker E2E (Oracle + Custom Python Policy)
     runs-on: ubuntu-latest
+    env:
+      ENV_FACTORY_HARBOR_BASE_IMAGE: public.ecr.aws/docker/library/python:3.12-slim
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -734,6 +736,8 @@ jobs:
   harbor-isolation-and-llm-e2e:
     name: Harbor Docker Isolation & LLM Container E2E (All 3 Verticals)
     runs-on: ubuntu-latest
+    env:
+      ENV_FACTORY_HARBOR_BASE_IMAGE: public.ecr.aws/docker/library/python:3.12-slim
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -795,6 +799,8 @@ jobs:
     name: Harbor Live-LLM Container Eval (Manual Dispatch)
     if: github.event_name == 'workflow_dispatch' && inputs.run_live_llm_eval == true
     runs-on: ubuntu-latest
+    env:
+      ENV_FACTORY_HARBOR_BASE_IMAGE: public.ecr.aws/docker/library/python:3.12-slim
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
