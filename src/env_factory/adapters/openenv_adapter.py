@@ -1851,6 +1851,7 @@ def create_openenv_app(
                     await websocket.send_text(json.dumps(err, allow_nan=False))
                     continue
 
+                ws_slot.last_accessed = time.monotonic()
                 resp, _, _ = await asyncio.to_thread(
                     _handle_jsonrpc_mcp,
                     rpc_req,
