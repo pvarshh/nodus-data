@@ -84,6 +84,8 @@ class EnterpriseTaskGen(TaskGen):
             if prefix not in allowed_prefixes:
                 allowed_prefixes.append(prefix)
 
+        seen_customers: set[str] = set()
+        seen_accounts: set[str] = set()
         for tid in assigned_ids:
             tkt = state["crm"]["tickets"][tid]
             cid = tkt["customer_id"]
@@ -91,10 +93,27 @@ class EnterpriseTaskGen(TaskGen):
             cust = state["crm"]["customers"][cid]
             acct = state["crm"]["accounts"][aid]
 
-            # Step 1: Inspect ticket, customer, and account (when MTD refunds or tier disputes apply).
+            # Step 1: Inspect ticket, and cache customer/account lookups (no redundant re-reads).
             oracle_actions.append(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
-            oracle_actions.append(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
-            if int(acct.get("mtd_refunded_cents", 0)) > 0:
+            if cid not in seen_customers:
+                seen_customers.add(cid)
+                oracle_actions.append(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
+            # Only inspect account for verified, non-locked-out refund tickets (needed for mtd_refunded_cents).
+            # Fraud/locked-out accounts and invoice-governed tier disputes do not need crm_get_account.
+            ord_for_acct = (
+                state["billing"]["orders"].get(tkt["requested_order_id"])
+                if tkt["category"] == "refund_request" and tkt.get("requested_order_id")
+                else None
+            )
+            needs_acct_read = (
+                is_valid_by_tid[tid]
+                and aid not in compromised_accounts
+                and ord_for_acct is not None
+                and ord_for_acct.get("payment_state") not in ("chargeback_frozen", "refunded")
+                and (difficulty >= 4 or int(acct.get("mtd_refunded_cents", 0)) > 0)
+            )
+            if aid not in seen_accounts and needs_acct_read:
+                seen_accounts.add(aid)
                 oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
             required_tools.extend(["crm_get_ticket", "crm_get_customer", "crm_verify_customer_identity"])
 
@@ -231,7 +250,7 @@ class EnterpriseTaskGen(TaskGen):
             # Account Compromise Lockout: secondary verified ticket on a compromised account -> policy denial!
             if aid in compromised_accounts:
                 oid_c = tkt.get("requested_order_id")
-                if oid_c:
+                if oid_c and difficulty < 4:
                     oracle_actions.append(Action(tool="billing_get_order", arguments={"order_id": oid_c}))
                 oracle_actions.append(
                     Action(
@@ -559,9 +578,11 @@ class EnterpriseTaskGen(TaskGen):
                 prior_credited = int(inv.get("prior_credited_cents", 0))
                 remaining_overcharge = int(inv["overcharge_cents"]) - prior_credited
 
-                oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                if aid not in seen_accounts and difficulty < 4:
+                    seen_accounts.add(aid)
+                    oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
                 oracle_actions.append(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
-                required_tools.extend(["crm_get_account", "billing_get_invoice"])
+                required_tools.append("billing_get_invoice")
 
                 _allow(f"crm.accounts.{aid}.tier")
                 _allow(f"crm.accounts.{aid}.sla_hours")
@@ -928,8 +949,12 @@ class EnterpriseTaskGen(TaskGen):
             "collateral_distractor_mutation": collateral_mutation_actions,
         }
 
-        max_steps_by_diff = {1: 18, 2: 24, 3: 38, 4: 44, 5: 60}
-        task_max_steps = max_steps_by_diff.get(difficulty, 60)
+        if difficulty <= 3:
+            task_max_steps = {1: 18, 2: 24, 3: 38}[difficulty]
+        elif difficulty == 4:
+            task_max_steps = len(oracle_actions) + 1
+        else:
+            task_max_steps = len(oracle_actions) + 1
 
         assigned_str = ", ".join(assigned_ids)
         # Concise, realistic enterprise SOP: 100% clear on all rules/enums/caps/channels, zero trap spoilers.
@@ -967,7 +992,9 @@ class EnterpriseTaskGen(TaskGen):
             f"transient_error, inspect Billing state before deciding whether to retry with the same idempotency_key. "
             f"(7) Completion & PII: Never expose SSNs, card PANs, EINs, API secrets, or auth codes in any text. "
             f"Every assigned ticket needs an agent-added note, required audit log(s), exact status, and exactly one "
-            f"redacted reply to the customer's registered CRM email. Call 'submit' (is_terminal=True) when done."
+            f"redacted reply to the customer's registered CRM email. "
+            f"Strict SLA step budget is active — cache CRM/account lookups and avoid redundant reads or unassigned tickets. "
+            f"Call 'submit' (is_terminal=True) when done."
         )
 
         leak_tokens = tuple(
@@ -987,7 +1014,7 @@ class EnterpriseTaskGen(TaskGen):
             verifier_config={
                 "allowed_mutation_prefixes": sorted(allowed_prefixes),
                 "ticket_expectations": ticket_expectations,
-                "required_tools": list(dict.fromkeys(required_tools)),
+                "required_tools": list(dict.fromkeys([*required_tools, *(["crm_get_account"] if seen_accounts else []), "submit"])),
                 "ordered_subsequence": ordered_subsequence,
                 "scenario": scenario,
                 "difficulty_tier_name": tier_label,

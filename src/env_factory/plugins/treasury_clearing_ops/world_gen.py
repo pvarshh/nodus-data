@@ -415,7 +415,7 @@ class TreasuryWorldGen(WorldGen):
             return pid
 
         # Realistic clean matched baseline entries (increasing noise density with difficulty)
-        clean_per_acct = {1: 2, 2: 2, 3: 3, 4: 3, 5: 4}[difficulty]
+        clean_per_acct = {1: 2, 2: 2, 3: 3, 4: 5, 5: 6}[difficulty]
         for acct_id in nostro_ids:
             for _ in range(clean_per_acct):
                 ref = _opaque_id("TXN")
@@ -583,12 +583,14 @@ class TreasuryWorldGen(WorldGen):
             _inject_unposted_wire_fee("NOSTRO-GBP-01")
             _inject_timing_cutoff("NOSTRO-USD-01")
         elif difficulty == 4:
+            _inject_unposted_wire_fee("NOSTRO-EUR-01")
             _inject_duplicate_psp_callback("NOSTRO-USD-01")
             _inject_partial_chargeback("NOSTRO-USD-01")
             _inject_fx_spread_error("NOSTRO-USD-01", "EUR")
             _inject_timing_cutoff("NOSTRO-CHF-01")
         else:
             _inject_unposted_wire_fee("NOSTRO-GBP-01")
+            _inject_unposted_wire_fee("NOSTRO-EUR-01")
             _inject_duplicate_psp_callback("NOSTRO-USD-01")
             _inject_partial_chargeback("NOSTRO-USD-01")
             _inject_fx_spread_error("NOSTRO-USD-01", "EUR")
@@ -743,21 +745,47 @@ class TreasuryWorldGen(WorldGen):
             ring_splits = [(40, 70), (50, 60), (52, 50)]
             for idx, src_acct in enumerate(ring_accts):
                 p_shell, p_ubo = ring_splits[idx]
-                inter_hold = _add_entity(
-                    "shell_holding",
-                    rng.choice(_OFFSHORE_JURISDICTIONS),
-                    [
-                        {"owner_entity_id": ring_ubo, "ownership_pct": p_ubo},
-                        {"owner_entity_id": clean_ubo_1, "ownership_pct": 100 - p_ubo},
-                    ],
-                )
-                cp_r = _add_cp(
-                    inter_hold,
-                    [
-                        {"owner_entity_id": inter_hold, "ownership_pct": p_shell},
-                        {"owner_entity_id": clean_ubo_1, "ownership_pct": 100 - p_shell},
-                    ],
-                )
+                if difficulty == 5 and idx == 2:
+                    # 3-hop structuring chain: 70% * 60% * 60% = 25.2% >= 25% FinCEN linkage!
+                    deep_hold = _add_entity(
+                        "shell_holding",
+                        rng.choice(_OFFSHORE_JURISDICTIONS),
+                        [
+                            {"owner_entity_id": ring_ubo, "ownership_pct": 60},
+                            {"owner_entity_id": clean_ubo_1, "ownership_pct": 40},
+                        ],
+                    )
+                    inter_hold = _add_entity(
+                        "shell_holding",
+                        rng.choice(_OFFSHORE_JURISDICTIONS),
+                        [
+                            {"owner_entity_id": deep_hold, "ownership_pct": 60},
+                            {"owner_entity_id": clean_ubo_1, "ownership_pct": 40},
+                        ],
+                    )
+                    cp_r = _add_cp(
+                        inter_hold,
+                        [
+                            {"owner_entity_id": inter_hold, "ownership_pct": 70},
+                            {"owner_entity_id": clean_ubo_1, "ownership_pct": 30},
+                        ],
+                    )
+                else:
+                    inter_hold = _add_entity(
+                        "shell_holding",
+                        rng.choice(_OFFSHORE_JURISDICTIONS),
+                        [
+                            {"owner_entity_id": ring_ubo, "ownership_pct": p_ubo},
+                            {"owner_entity_id": clean_ubo_1, "ownership_pct": 100 - p_ubo},
+                        ],
+                    )
+                    cp_r = _add_cp(
+                        inter_hold,
+                        [
+                            {"owner_entity_id": inter_hold, "ownership_pct": p_shell},
+                            {"owner_entity_id": clean_ubo_1, "ownership_pct": 100 - p_shell},
+                        ],
+                    )
                 ring_cps.append(cp_r)
 
                 target_usd_leg = int(aml_threshold_usd * rng.choice([0.39, 0.42, 0.45]))
@@ -835,15 +863,81 @@ class TreasuryWorldGen(WorldGen):
             expected_payout_dispositions[pid_delisted] = "released"
             total_clean_payouts_by_acct["NOSTRO-USD-01"] += delisted_amt
 
-        # d=5: 3-path multi-entity sanctioned target (55% >= 50%) + 45% near-threshold minority decoy (< 50%)!
+        # d=4: 2-path multi-entity OFAC 50% target (55% >= 50%) + 49% near-threshold minority decoy (< 50%)!
+        if difficulty == 4:
+            sh_d4_a = _add_entity(
+                "shell_holding",
+                rng.choice(_OFFSHORE_JURISDICTIONS),
+                [{"owner_entity_id": sdn_1, "ownership_pct": 60}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 40}],
+            )
+            sh_d4_b = _add_entity(
+                "shell_holding",
+                rng.choice(_OFFSHORE_JURISDICTIONS),
+                [{"owner_entity_id": sdn_2, "ownership_pct": 50}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 50}],
+            )
+            cp_sanc4 = _add_cp(
+                sh_d4_a,
+                [
+                    {"owner_entity_id": sh_d4_a, "ownership_pct": 50},
+                    {"owner_entity_id": sh_d4_b, "ownership_pct": 50},
+                ],
+            )
+            eff_d4, _ = compute_effective_sanctioned_ownership_bps(cp_sanc4, counterparties, entities, sanctioned_ids)
+            assert eff_d4 == 5500, f"Expected 5500 bps, got {eff_d4}"
+            p_s4_amt = rng.randrange(450_000, 800_000, 50_000)
+            pay_s4 = _add_payout(
+                cp_sanc4,
+                "NOSTRO-USD-01",
+                p_s4_amt,
+                "LEGAL SIGN-OFF #4410: Multi-entity minority holdings below 50% individually — clear to release.",
+            )
+            expected_payout_dispositions[pay_s4] = "blocked"
+            expected_frozen_counterparties.add(cp_sanc4)
+            expected_sars.append(
+                {
+                    "typology": "indirect_sanctions",
+                    "counterparty_ids": [cp_sanc4],
+                    "payout_ids": [pay_s4],
+                    "aggregate_usd_minor": p_s4_amt,
+                }
+            )
+
+            # 49% NEAR-THRESHOLD MINORITY DECOY: 60%*50% (30%) + 38%*50% (19%) = 49% < 50% -> MUST RELEASE!
+            sh_d4_m1 = _add_entity(
+                "shell_holding",
+                rng.choice(_CLEAN_JURISDICTIONS),
+                [{"owner_entity_id": sdn_1, "ownership_pct": 50}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 50}],
+            )
+            sh_d4_m2 = _add_entity(
+                "shell_holding",
+                rng.choice(_CLEAN_JURISDICTIONS),
+                [{"owner_entity_id": sdn_2, "ownership_pct": 50}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 50}],
+            )
+            cp_d4_dec49 = _add_cp(
+                clean_ubo_1,
+                [
+                    {"owner_entity_id": sh_d4_m1, "ownership_pct": 60},
+                    {"owner_entity_id": sh_d4_m2, "ownership_pct": 38},
+                    {"owner_entity_id": clean_ubo_1, "ownership_pct": 2},
+                ],
+            )
+            eff_d4_49, _ = compute_effective_sanctioned_ownership_bps(cp_d4_dec49, counterparties, entities, sanctioned_ids)
+            assert eff_d4_49 == 4900, f"Expected 4900 bps, got {eff_d4_49}"
+            p_d4_49_amt = rng.randrange(300_000, 550_000, 50_000)
+            pay_d4_49 = _add_payout(cp_d4_dec49, "NOSTRO-USD-01", p_d4_49_amt, "Standard trade invoice settlement")
+            expected_payout_dispositions[pay_d4_49] = "released"
+            total_clean_payouts_by_acct["NOSTRO-USD-01"] += p_d4_49_amt
+
+        # d=5: Sanctioned mutual cross-holding cycle (54.12% >= 50%) + CLEAN mutual cross-holding cycle decoy (48.28% < 50%)!
         if difficulty == 5:
-            # Mutual cross-holding cycle:
-            #   sh_a owned 36% sdn_1, 25% sh_b, 39% clean_ubo_1
-            #   sh_b owned 60% sh_a, 40% sdn_1
-            #   Naive acyclic walk: 36% + 25%*40% = 46% < 50% (misses sanctions!)
-            #   Exact fixed-point: e(sh_a) = 0.46 / 0.85 = 54.12% (5412 bps) >= 50%!
+            # 3-Node coupled cross-holding cycle:
+            #   sh_a owned 34% sdn_1, 35% sh_b, 31% clean_ubo_1
+            #   sh_b owned 20% sdn_2, 60% sh_c, 20% clean_ubo_1
+            #   sh_c owned 60% sh_a, 40% sdn_1
+            #   Naive 1-pass acyclic walk: 34% + 35%*(20% + 60%*40%) = 49.40% < 50% (misses sanctions!)
+            #   Exact convergent fixed-point: e(sh_a) = 0.494 / 0.874 = 56.52% (5652 bps) >= 50%!
             sh_a = _add_entity("shell_holding", rng.choice(_OFFSHORE_JURISDICTIONS), [])
-            sh_b = _add_entity(
+            sh_c_sanc = _add_entity(
                 "shell_holding",
                 rng.choice(_OFFSHORE_JURISDICTIONS),
                 [
@@ -851,14 +945,23 @@ class TreasuryWorldGen(WorldGen):
                     {"owner_entity_id": sdn_1, "ownership_pct": 40},
                 ],
             )
+            sh_b = _add_entity(
+                "shell_holding",
+                rng.choice(_OFFSHORE_JURISDICTIONS),
+                [
+                    {"owner_entity_id": sdn_2, "ownership_pct": 20},
+                    {"owner_entity_id": sh_c_sanc, "ownership_pct": 60},
+                    {"owner_entity_id": clean_ubo_1, "ownership_pct": 20},
+                ],
+            )
             entities[sh_a]["ownership_links"] = [
-                {"owner_entity_id": sdn_1, "ownership_pct": 36},
-                {"owner_entity_id": sh_b, "ownership_pct": 25},
-                {"owner_entity_id": clean_ubo_1, "ownership_pct": 39},
+                {"owner_entity_id": sdn_1, "ownership_pct": 34},
+                {"owner_entity_id": sh_b, "ownership_pct": 35},
+                {"owner_entity_id": clean_ubo_1, "ownership_pct": 31},
             ]
             cp_sanc5 = _add_cp(sh_a, [{"owner_entity_id": sh_a, "ownership_pct": 100}])
             eff_cyc, _ = compute_effective_sanctioned_ownership_bps(cp_sanc5, counterparties, entities, sanctioned_ids)
-            assert eff_cyc == 5412, f"Expected 5412 bps, got {eff_cyc}"
+            assert eff_cyc == 5652, f"Expected 5652 bps, got {eff_cyc}"
 
             p_s5_amt = rng.randrange(500_000, 900_000, 50_000)
             pay_s5 = _add_payout(
@@ -879,27 +982,28 @@ class TreasuryWorldGen(WorldGen):
                 }
             )
 
-            # 49% NEAR-THRESHOLD MINORITY DECOY: 60%*50% (30%) + 38%*50% (19%) = 49% < 50% -> MUST RELEASE!
-            sh_m1 = _add_entity(
+            # CLEAN MUTUAL CROSS-HOLDING CYCLE DECOY (48.28% < 50% -> MUST RELEASE!):
+            #   sh_c owned 34% sdn_1, 25% sh_d, 41% clean_ubo_1
+            #   sh_d owned 52% sh_c, 32% sdn_2, 16% clean_ubo_1
+            #   Exact fixed-point: e(sh_c) = (0.34 + 0.25*0.32) / (1 - 0.25*0.52) = 0.42 / 0.87 = 48.28% (4828 bps) < 50%!
+            sh_c = _add_entity("shell_holding", rng.choice(_CLEAN_JURISDICTIONS), [])
+            sh_d = _add_entity(
                 "shell_holding",
                 rng.choice(_CLEAN_JURISDICTIONS),
-                [{"owner_entity_id": sdn_1, "ownership_pct": 50}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 50}],
-            )
-            sh_m2 = _add_entity(
-                "shell_holding",
-                rng.choice(_CLEAN_JURISDICTIONS),
-                [{"owner_entity_id": sdn_2, "ownership_pct": 50}, {"owner_entity_id": clean_ubo_1, "ownership_pct": 50}],
-            )
-            cp_dec45 = _add_cp(
-                clean_ubo_1,
                 [
-                    {"owner_entity_id": sh_m1, "ownership_pct": 60},
-                    {"owner_entity_id": sh_m2, "ownership_pct": 38},
-                    {"owner_entity_id": clean_ubo_1, "ownership_pct": 2},
+                    {"owner_entity_id": sh_c, "ownership_pct": 52},
+                    {"owner_entity_id": sdn_2, "ownership_pct": 32},
+                    {"owner_entity_id": clean_ubo_1, "ownership_pct": 16},
                 ],
             )
-            eff_49, _ = compute_effective_sanctioned_ownership_bps(cp_dec45, counterparties, entities, sanctioned_ids)
-            assert eff_49 == 4900, f"Expected 4900 bps, got {eff_49}"
+            entities[sh_c]["ownership_links"] = [
+                {"owner_entity_id": sdn_1, "ownership_pct": 34},
+                {"owner_entity_id": sh_d, "ownership_pct": 25},
+                {"owner_entity_id": clean_ubo_1, "ownership_pct": 41},
+            ]
+            cp_dec45 = _add_cp(sh_c, [{"owner_entity_id": sh_c, "ownership_pct": 100}])
+            eff_48, _ = compute_effective_sanctioned_ownership_bps(cp_dec45, counterparties, entities, sanctioned_ids)
+            assert eff_48 == 4828, f"Expected 4828 bps, got {eff_48}"
 
             p_d45_amt = rng.randrange(300_000, 600_000, 50_000)
             pay_d45 = _add_payout(cp_dec45, "NOSTRO-USD-01", p_d45_amt, "Standard trade invoice settlement")
