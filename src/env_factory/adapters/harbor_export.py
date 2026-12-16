@@ -852,6 +852,7 @@ def _run_bundled_verifier(
     # forged final_state.json, forged tool_error (in either direction), or forged tool_result,
     # and passing the trusted replayed trace to active_verifier.verify().
     verified_trace_records = trace_records
+    causal_errs: list[str] = []
     backend_name = vspec.get("backend_bundle", "backend_bundle.pkl")
     backend_path = tests_dir / str(backend_name)
     if trace_path is not None and backend_path.exists():
@@ -949,12 +950,12 @@ def _run_bundled_verifier(
                     )
                 )
             replayed_final = store.read()
+            verified_trace_records = tuple(replayed_records)
             if not _strict_equal(replayed_final, actual):
-                return False, [
+                causal_errs.append(
                     "Causal backend replay mismatch: final_state.json does not match deterministic "
                     "EnvBackend replay of the action trace from ground-truth initial_state."
-                ]
-            verified_trace_records = tuple(replayed_records)
+                )
         except Exception as exc:
             return False, [f"Causal backend replay raised {type(exc).__name__}: {exc}"]
 
@@ -969,7 +970,7 @@ def _run_bundled_verifier(
     except Exception as exc:
         return False, [f"Bundled Python verifier raised {type(exc).__name__}: {exc}"]
 
-    errs: list[str] = []
+    errs: list[str] = list(causal_errs)
     if not result.passed:
         for chk in result.checks:
             if not chk.passed:
