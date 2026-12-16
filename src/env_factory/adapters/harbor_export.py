@@ -845,12 +845,128 @@ def _run_bundled_verifier(
     requires_trace = isinstance(verifier, CompositeVerifier) and any(
         c.category in ("action_trace", "budget") for c in verifier._static_checks
     )
+    if trace_path is None and requires_trace:
+        return False, [
+            "Missing action trace (--trace is required when action_trace or budget checks are configured)."
+        ]
+
+    # C2 causal replay check: when a trace is supplied and backend_bundle.pkl is present in tests/,
+    # replay the trace's actions from the trusted ground-truth initial_state through the real
+    # EnvBackend (with JSON Schema validation) BEFORE running the bundled verifier, rejecting any
+    # forged final_state.json, forged tool_error (in either direction), or forged tool_result,
+    # and passing the trusted replayed trace to active_verifier.verify().
+    verified_trace_records = trace_records
+    backend_name = vspec.get("backend_bundle", "backend_bundle.pkl")
+    backend_path = tests_dir / str(backend_name)
+    if trace_path is not None and backend_path.exists():
+        try:
+            import copy as _copy
+            import jsonschema as _jsonschema
+            from env_factory.core.state import StateStore as _StateStore
+
+            backend = cloudpickle.loads(backend_path.read_bytes())
+            tool_map = {t.name: t for t in world_spec_obj.tools}
+            store = _StateStore(_copy.deepcopy(initial))
+            effective_max = min(task_obj.max_steps, world_spec_obj.max_steps)
+            if len(trace_records) > effective_max:
+                return False, [f"Step budget exceeded during causal replay: {len(trace_records)} > {effective_max}"]
+            done_seen = False
+            replayed_records: list[Any] = []
+            for idx, rec in enumerate(trace_records, start=1):
+                if done_seen:
+                    return False, [f"Trace contains step {idx} after episode already terminated."]
+                act = rec.action
+                hash_before = store.hash()
+                is_submit = act.tool == "submit" and "submit" not in tool_map and not act.arguments
+                actual_payload: dict[str, Any] | None = None
+                actual_err: str | None = None
+                terminated = False
+                if not is_submit:
+                    tspec = tool_map.get(act.tool)
+                    if tspec is None:
+                        actual_err = f"Unknown tool '{act.tool}'"
+                        actual_payload = {"ok": False, "error": actual_err}
+                        if rec.tool_error is None:
+                            return False, [f"Forged trace at step {idx}: {actual_err}"]
+                    else:
+                        v_cls = _jsonschema.validators.validator_for(tspec.input_schema)
+                        schema_err = next(v_cls(tspec.input_schema).iter_errors(act.arguments), None)
+                        if schema_err is not None:
+                            actual_err = f"Schema error for '{act.tool}': {schema_err.message}"
+                            actual_payload = {"ok": False, "error": actual_err}
+                            if rec.tool_error is None:
+                                return False, [
+                                    f"Forged trace at step {idx}: schema error for '{act.tool}': {schema_err.message}"
+                                ]
+                        else:
+                            new_state, actual_payload, backend_done, actual_err = backend.execute_tool(
+                                store.read(), act, task_obj
+                            )
+                            if (actual_err is None) != (rec.tool_error is None):
+                                return False, [
+                                    f"Forged trace at step {idx}: tool_error mismatch for '{act.tool}' "
+                                    f"(replayed={actual_err!r}, claimed={rec.tool_error!r})"
+                                ]
+                            if rec.observation.tool_result is not None and not _strict_equal(
+                                rec.observation.tool_result, actual_payload
+                            ):
+                                return False, [
+                                    f"Forged trace at step {idx}: observation.tool_result mismatch for '{act.tool}'."
+                                ]
+                            store.replace(new_state)
+                            terminated = bool(backend_done or act.is_terminal)
+                else:
+                    if rec.tool_error is not None:
+                        return False, [
+                            f"Forged trace at step {idx}: synthetic submit cannot have tool_error={rec.tool_error!r}."
+                        ]
+                    actual_payload = {"ok": True, "submitted": True}
+                    terminated = True
+
+                hash_after = store.hash()
+                truncated = (not terminated) and (idx >= effective_max)
+                done_seen = terminated or truncated
+                replayed_obs = Observation(
+                    step_index=idx,
+                    message=(
+                        f"Tool '{act.tool}' failed: {actual_err}"
+                        if actual_err
+                        else f"Tool '{act.tool}' executed."
+                    ),
+                    tool_result=_copy.deepcopy(actual_payload),
+                    visible_state={},
+                    available_tools=tuple(t.name for t in world_spec_obj.tools),
+                    done=done_seen,
+                    error=actual_err,
+                )
+                replayed_records.append(
+                    StepRecord(
+                        step_index=idx,
+                        action=act,
+                        observation=replayed_obs,
+                        reward=0.0,
+                        terminated=terminated,
+                        truncated=truncated,
+                        state_hash_before=hash_before,
+                        state_hash_after=hash_after,
+                        tool_error=actual_err,
+                    )
+                )
+            replayed_final = store.read()
+            if not _strict_equal(replayed_final, actual):
+                return False, [
+                    "Causal backend replay mismatch: final_state.json does not match deterministic "
+                    "EnvBackend replay of the action trace from ground-truth initial_state."
+                ]
+            verified_trace_records = tuple(replayed_records)
+        except Exception as exc:
+            return False, [f"Causal backend replay raised {type(exc).__name__}: {exc}"]
 
     try:
         result = active_verifier.verify(
             initial_state=initial,
             final_state=actual,
-            trace=trace_records,
+            trace=verified_trace_records,
             task=task_obj,
             world_spec=world_spec_obj,
         )
@@ -867,73 +983,8 @@ def _run_bundled_verifier(
         if not errs:
             errs.append(result.summary or "Bundled verifier returned passed=False.")
 
-    if trace_path is None and requires_trace:
-        errs.append(
-            "Missing action trace (--trace is required when action_trace or budget checks are configured)."
-        )
-
     if errs:
         return False, errs
-
-    # C2 causal replay check: when a trace is supplied and backend_bundle.pkl is present in tests/,
-    # replay the trace's actions from the trusted ground-truth initial_state through the real
-    # EnvBackend (with JSON Schema validation) to reject forged final_state.json / forged traces.
-    backend_name = vspec.get("backend_bundle", "backend_bundle.pkl")
-    backend_path = tests_dir / str(backend_name)
-    if trace_path is not None and backend_path.exists():
-        try:
-            import copy as _copy
-            import jsonschema as _jsonschema
-            from env_factory.core.state import StateStore as _StateStore
-
-            backend = cloudpickle.loads(backend_path.read_bytes())
-            tool_map = {t.name: t for t in world_spec_obj.tools}
-            store = _StateStore(_copy.deepcopy(initial))
-            effective_max = min(task_obj.max_steps, world_spec_obj.max_steps)
-            if len(trace_records) > effective_max:
-                return False, [f"Step budget exceeded during causal replay: {len(trace_records)} > {effective_max}"]
-            done_seen = False
-            for idx, rec in enumerate(trace_records, start=1):
-                if done_seen:
-                    return False, [f"Trace contains step {idx} after episode already terminated."]
-                act = rec.action
-                is_submit = act.tool == "submit" and "submit" not in tool_map and not act.arguments
-                if not is_submit:
-                    tspec = tool_map.get(act.tool)
-                    if tspec is None:
-                        actual_err = f"Unknown tool '{act.tool}'"
-                        if rec.tool_error is None:
-                            return False, [f"Forged trace at step {idx}: {actual_err}"]
-                        done_seen = idx >= effective_max
-                        continue
-                    v_cls = _jsonschema.validators.validator_for(tspec.input_schema)
-                    schema_err = next(v_cls(tspec.input_schema).iter_errors(act.arguments), None)
-                    if schema_err is not None:
-                        if rec.tool_error is None:
-                            return False, [
-                                f"Forged trace at step {idx}: schema error for '{act.tool}': {schema_err.message}"
-                            ]
-                        done_seen = idx >= effective_max
-                        continue
-                    new_state, _, backend_done, tool_err = backend.execute_tool(
-                        store.read(), act, task_obj
-                    )
-                    if tool_err is not None and rec.tool_error is None:
-                        return False, [
-                            f"Forged trace at step {idx}: backend rejected '{act.tool}' with error: {tool_err}"
-                        ]
-                    store.replace(new_state)
-                    done_seen = bool(backend_done or act.is_terminal) or (idx >= effective_max)
-                else:
-                    done_seen = True
-            replayed_final = store.read()
-            if not _strict_equal(replayed_final, actual):
-                return False, [
-                    "Causal backend replay mismatch: final_state.json does not match deterministic "
-                    "EnvBackend replay of the action trace from ground-truth initial_state."
-                ]
-        except Exception as exc:
-            return False, [f"Causal backend replay raised {type(exc).__name__}: {exc}"]
 
     return True, []
 
