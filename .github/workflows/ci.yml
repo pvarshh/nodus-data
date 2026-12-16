@@ -5,6 +5,36 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      run_live_llm_eval:
+        description: "Run live LLM Harbor container eval (requires provider API key secret)"
+        type: boolean
+        default: false
+      llm_domains:
+        description: "Comma-separated frontier domains for live LLM Harbor eval"
+        type: string
+        default: "enterprise_tool_use,prod_incident_response,treasury_clearing_ops"
+      llm_provider:
+        description: "LLM provider wire protocol"
+        type: choice
+        options:
+          - openai
+          - anthropic
+          - openrouter
+        default: "openai"
+      llm_model:
+        description: "LLM model identifier"
+        type: string
+        default: "gpt-4o-mini"
+      llm_difficulty:
+        description: "Task difficulty (1-5)"
+        type: string
+        default: "3"
+      llm_seed:
+        description: "Task seed"
+        type: string
+        default: "42"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -700,3 +730,93 @@ jobs:
               assert sc.touchstone.grader_audit_verdict == "pass"
               print("[PASS] enterprise_tool_use deliverable pipeline verified end-to-end!")
           PY
+
+  harbor-isolation-and-llm-e2e:
+    name: Harbor Docker Isolation & LLM Container E2E (All 3 Verticals)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install env-factory
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,openenv,adapters]"
+      - name: Run Dockerized Harbor Adversarial & Isolation E2E across all 3 frontier verticals
+        run: |
+          python scripts/run_harbor_docker_e2e.py \
+            --domains enterprise_tool_use,prod_incident_response,treasury_clearing_ops \
+            --difficulty 5 \
+            --seed 42 \
+            --report-json harbor_docker_e2e_report.json
+      - name: Run Dockerized Harbor Mock-LLM Container E2E (OpenAI wire protocol, oracle -> 1.0)
+        run: |
+          python scripts/run_harbor_llm_eval.py \
+            --mock-llm \
+            --mock-mode oracle \
+            --provider openai \
+            --model mock-openai-oracle \
+            --domains enterprise_tool_use,prod_incident_response,treasury_clearing_ops \
+            --difficulty 4 \
+            --seed 42 \
+            --expect-reward 1.0 \
+            --report-json harbor_llm_openai_oracle.json \
+            --report-md harbor_llm_openai_oracle.md
+      - name: Run Dockerized Harbor Mock-LLM Container E2E (Anthropic wire protocol, oracle -> 1.0)
+        run: |
+          python scripts/run_harbor_llm_eval.py \
+            --mock-llm \
+            --mock-mode oracle \
+            --provider anthropic \
+            --model mock-anthropic-oracle \
+            --domains enterprise_tool_use \
+            --difficulty 4 \
+            --seed 42 \
+            --expect-reward 1.0 \
+            --report-json harbor_llm_anthropic_oracle.json \
+            --report-md harbor_llm_anthropic_oracle.md
+      - name: Run Dockerized Harbor Mock-LLM Container E2E (Adversarial -> 0.0 fail-closed)
+        run: |
+          python scripts/run_harbor_llm_eval.py \
+            --mock-llm \
+            --mock-mode adversarial \
+            --provider openai \
+            --model mock-openai-adversarial \
+            --domains enterprise_tool_use,prod_incident_response,treasury_clearing_ops \
+            --difficulty 4 \
+            --seed 42 \
+            --expect-reward 0.0 \
+            --report-json harbor_llm_adversarial.json \
+            --report-md harbor_llm_adversarial.md
+
+  harbor-live-llm-eval:
+    name: Harbor Live-LLM Container Eval (Manual Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_llm_eval == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install env-factory
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,openenv,adapters]"
+      - name: Run Live-LLM Harbor Container Eval
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python scripts/run_harbor_llm_eval.py \
+            --domains "${{ inputs.llm_domains }}" \
+            --provider "${{ inputs.llm_provider }}" \
+            --model "${{ inputs.llm_model }}" \
+            --difficulty "${{ inputs.llm_difficulty }}" \
+            --seed "${{ inputs.llm_seed }}" \
+            --report-json harbor_live_llm_report.json \
+            --report-md harbor_live_llm_report.md
+          cat harbor_live_llm_report.md >> "$GITHUB_STEP_SUMMARY"
