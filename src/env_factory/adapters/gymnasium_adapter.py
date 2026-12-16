@@ -23,7 +23,7 @@ from pydantic import ValidationError
 
 from env_factory.core.plugin import EnvBackend, TaskGen, Verifier, VerticalPlugin, WorldGen
 from env_factory.core.runner import EnvRunner
-from env_factory.core.state import canonical_hash
+from env_factory.core.state import canonical_hash, fast_deepcopy
 from env_factory.core.types import Action, PolicySpec, TaskSpec, ToolSpec, WorldInstance, WorldSpec
 from env_factory.verifier.base import CompositeVerifier
 from env_factory.verifier.checks import NoUnintendedMutationCheck, StateDiffCheck
@@ -371,7 +371,7 @@ class GymnasiumEnvAdapter(gym.Env):
         if self._obs_mode == "text":
             return json.dumps(obs_dict, sort_keys=True, ensure_ascii=True, default=str, allow_nan=False)
         # Ensure fresh non-shared containers (including lists/dicts) for Gymnasium compliance.
-        fresh = copy.deepcopy(obs_dict)
+        fresh = fast_deepcopy(obs_dict)
         if isinstance(fresh.get("available_tools"), tuple):
             fresh["available_tools"] = list(fresh["available_tools"])
         return fresh
@@ -425,7 +425,7 @@ class GymnasiumEnvAdapter(gym.Env):
             float(res.reward),
             bool(res.terminated),
             bool(res.truncated),
-            copy.deepcopy(dict(res.info)),
+            fast_deepcopy(dict(res.info)),
         )
 
     def render(self) -> str:
