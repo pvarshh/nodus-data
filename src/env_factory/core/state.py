@@ -9,6 +9,30 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+_FAST_ATOMIC_TYPES: tuple[type, ...] = (type(None), bool, int, float, str, bytes)
+
+
+def _fast_deepcopy_inner(value: Any) -> Any:
+    t = type(value)
+    if t in _FAST_ATOMIC_TYPES:
+        return value
+    if t is dict:
+        return {_fast_deepcopy_inner(k): _fast_deepcopy_inner(v) for k, v in value.items()}
+    if t is list:
+        return [_fast_deepcopy_inner(v) for v in value]
+    if t is tuple:
+        return tuple(_fast_deepcopy_inner(v) for v in value)
+    return copy.deepcopy(value)
+
+
+def fast_deepcopy(value: Any) -> Any:
+    """Fast deep copy for JSON-like trees (dict/list/tuple/primitives), falling back to copy.deepcopy."""
+    try:
+        return _fast_deepcopy_inner(value)
+    except RecursionError:
+        return copy.deepcopy(value)
+
+
 _SENTINEL_KEYS: frozenset[str] = frozenset(
     {
         "__nonfinite__",
@@ -35,7 +59,32 @@ def _canonicalize(value: Any) -> Any:
     - sets and frozensets serialize deterministically independent of PYTHONHASHSEED.
     - dicts with mixed or non-string keys sort deterministically without TypeError or key collisions.
     """
-    if value is None or isinstance(value, (bool, int, str)):
+    t = type(value)
+    if value is None or t is str or t is int or t is bool:
+        return value
+    if t is float:
+        if math.isnan(value):
+            return {"__nonfinite__": "NaN"}
+        if math.isinf(value):
+            return {"__nonfinite__": "Infinity" if value > 0 else "-Infinity"}
+        return 0.0 if value == 0.0 else value
+    if t is dict:
+        all_str = True
+        for k in value:
+            if type(k) is not str:
+                all_str = False
+                break
+        if all_str:
+            canon_dict = {k: _canonicalize(v) for k, v in value.items()}
+            if len(canon_dict) == 1 and next(iter(canon_dict)) in _SENTINEL_KEYS:
+                return {"__escaped_dict__": canon_dict}
+            return canon_dict
+    elif t is list:
+        return [_canonicalize(v) for v in value]
+    elif t is tuple:
+        return {"__tuple__": [_canonicalize(v) for v in value]}
+
+    if isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
         if math.isnan(value):
@@ -62,7 +111,7 @@ def _canonicalize(value: Any) -> Any:
         return {tag: items}
     if isinstance(value, dict):
         if all(type(k) is str for k in value):
-            canon_dict = {k: _canonicalize(value[k]) for k in sorted(value)}
+            canon_dict = {k: _canonicalize(v) for k, v in value.items()}
             if len(canon_dict) == 1 and next(iter(canon_dict)) in _SENTINEL_KEYS:
                 return {"__escaped_dict__": canon_dict}
             return canon_dict
@@ -170,8 +219,8 @@ class StateDiff:
             {
                 "path": c.path,
                 "kind": c.kind,
-                "before": copy.deepcopy(c.before),
-                "after": copy.deepcopy(c.after),
+                "before": fast_deepcopy(c.before),
+                "after": fast_deepcopy(c.after),
             }
             for c in self.changes
         ]
@@ -194,8 +243,8 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                 FieldChange(
                     path=path or "$",
                     kind="modified",
-                    before=copy.deepcopy(a),
-                    after=copy.deepcopy(b),
+                    before=fast_deepcopy(a),
+                    after=fast_deepcopy(b),
                 )
             )
             return
@@ -210,7 +259,7 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                                 path=child,
                                 kind="added",
                                 before=None,
-                                after=copy.deepcopy(b[k]),
+                                after=fast_deepcopy(b[k]),
                             )
                         )
                     elif k not in b:
@@ -218,7 +267,7 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                             FieldChange(
                                 path=child,
                                 kind="removed",
-                                before=copy.deepcopy(a[k]),
+                                before=fast_deepcopy(a[k]),
                                 after=None,
                             )
                         )
@@ -238,8 +287,8 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                         FieldChange(
                             path=path or "$",
                             kind="modified",
-                            before=copy.deepcopy(a),
-                            after=copy.deepcopy(b),
+                            before=fast_deepcopy(a),
+                            after=fast_deepcopy(b),
                         )
                     )
                 return
@@ -257,7 +306,7 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                             path=child,
                             kind="added",
                             before=None,
-                            after=copy.deepcopy(b_typed[tk][1]),
+                            after=fast_deepcopy(b_typed[tk][1]),
                         )
                     )
                 elif tk not in b_typed:
@@ -265,7 +314,7 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                         FieldChange(
                             path=child,
                             kind="removed",
-                            before=copy.deepcopy(a_typed[tk][1]),
+                            before=fast_deepcopy(a_typed[tk][1]),
                             after=None,
                         )
                     )
@@ -282,12 +331,12 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
             for i in range(min_len, len(a)):
                 child = f"{path}.{i}" if path else str(i)
                 changes.append(
-                    FieldChange(path=child, kind="removed", before=copy.deepcopy(a[i]), after=None)
+                    FieldChange(path=child, kind="removed", before=fast_deepcopy(a[i]), after=None)
                 )
             for i in range(min_len, len(b)):
                 child = f"{path}.{i}" if path else str(i)
                 changes.append(
-                    FieldChange(path=child, kind="added", before=None, after=copy.deepcopy(b[i]))
+                    FieldChange(path=child, kind="added", before=None, after=fast_deepcopy(b[i]))
                 )
             return
         if not strict_equal(a, b):
@@ -295,8 +344,8 @@ def compute_state_diff(before: Any, after: Any, prefix: str = "", *, deep_lists:
                 FieldChange(
                     path=path or "$",
                     kind="modified",
-                    before=copy.deepcopy(a),
-                    after=copy.deepcopy(b),
+                    before=fast_deepcopy(a),
+                    after=fast_deepcopy(b),
                 )
             )
 
@@ -351,22 +400,33 @@ class StateStore:
     def __init__(self, initial_state: dict[str, Any]) -> None:
         if not isinstance(initial_state, dict):
             raise TypeError(f"StateStore requires a dict initial_state, got {type(initial_state).__name__}")
-        self._state: dict[str, Any] = copy.deepcopy(initial_state)
+        self._state: dict[str, Any] = fast_deepcopy(initial_state)
+        self._cached_hash: str | None = None
+        self._hash_cache_enabled: bool = True
 
     def read(self) -> dict[str, Any]:
-        return copy.deepcopy(self._state)
+        return fast_deepcopy(self._state)
 
     def unsafe_ref(self) -> dict[str, Any]:
         """Direct mutable reference for backend execution inside a controlled step."""
+        self._cached_hash = None
+        self._hash_cache_enabled = False
         return self._state
 
     def replace(self, new_state: dict[str, Any]) -> None:
         if not isinstance(new_state, dict):
             raise TypeError(f"StateStore.replace requires a dict, got {type(new_state).__name__}")
-        self._state = copy.deepcopy(new_state)
+        self._state = fast_deepcopy(new_state)
+        self._cached_hash = None
+        self._hash_cache_enabled = True
 
     def hash(self) -> str:
-        return canonical_hash(self._state)
+        if self._hash_cache_enabled and self._cached_hash is not None:
+            return self._cached_hash
+        digest = canonical_hash(self._state)
+        if self._hash_cache_enabled:
+            self._cached_hash = digest
+        return digest
 
     def diff_from(self, baseline: dict[str, Any]) -> StateDiff:
         return compute_state_diff(baseline, self._state)

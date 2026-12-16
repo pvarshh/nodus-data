@@ -845,10 +845,6 @@ def _run_bundled_verifier(
     requires_trace = isinstance(verifier, CompositeVerifier) and any(
         c.category in ("action_trace", "budget") for c in verifier._static_checks
     )
-    if trace_path is None and requires_trace:
-        return False, [
-            "Missing action trace (--trace is required when action_trace or budget checks are configured)."
-        ]
 
     # C2 causal replay check: when a trace is supplied and backend_bundle.pkl is present in tests/,
     # replay the trace's actions from the trusted ground-truth initial_state through the real
@@ -982,6 +978,11 @@ def _run_bundled_verifier(
                 )
         if not errs:
             errs.append(result.summary or "Bundled verifier returned passed=False.")
+
+    if trace_path is None and requires_trace:
+        errs.append(
+            "Missing action trace (--trace is required when action_trace or budget checks are configured)."
+        )
 
     if errs:
         return False, errs

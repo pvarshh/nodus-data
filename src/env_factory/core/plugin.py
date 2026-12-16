@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
@@ -107,9 +108,10 @@ class VerticalPlugin(ABC):
 
 
 class PluginRegistry:
-    """In-memory registry for vertical plugins."""
+    """Thread-safe in-memory registry for vertical plugins."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._plugins: dict[str, VerticalPlugin] = {}
 
     def register(self, plugin: VerticalPlugin, *, overwrite: bool = False) -> None:
@@ -123,15 +125,18 @@ class PluginRegistry:
                 f"Plugin.world_spec() must return a WorldSpec, got {type(spec).__name__}"
             )
         domain = spec.domain
-        if domain in self._plugins and not overwrite:
-            raise ValueError(f"Plugin for domain '{domain}' is already registered.")
-        self._plugins[domain] = plugin
+        with self._lock:
+            if domain in self._plugins and not overwrite:
+                raise ValueError(f"Plugin for domain '{domain}' is already registered.")
+            self._plugins[domain] = plugin
 
     def get(self, domain: str) -> VerticalPlugin:
-        if domain not in self._plugins:
-            known = ", ".join(sorted(self._plugins)) or "<none>"
-            raise KeyError(f"Unknown plugin domain '{domain}'. Registered: {known}")
-        return self._plugins[domain]
+        with self._lock:
+            if domain not in self._plugins:
+                known = ", ".join(sorted(self._plugins)) or "<none>"
+                raise KeyError(f"Unknown plugin domain '{domain}'. Registered: {known}")
+            return self._plugins[domain]
 
     def list_domains(self) -> list[str]:
-        return sorted(self._plugins.keys())
+        with self._lock:
+            return sorted(self._plugins.keys())

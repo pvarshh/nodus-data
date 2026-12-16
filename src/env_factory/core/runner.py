@@ -11,7 +11,7 @@ from typing import Any, Iterable
 import jsonschema
 
 from env_factory.core.plugin import VerticalPlugin
-from env_factory.core.state import StateStore, canonical_hash, canonical_json
+from env_factory.core.state import StateStore, canonical_hash, canonical_json, fast_deepcopy
 from env_factory.core.types import (
     Action,
     EpisodeTrace,
@@ -186,7 +186,7 @@ class EnvRunner:
 
         self._world = resolved_world
         self._task = resolved_task
-        self._initial_state = copy.deepcopy(self._world.initial_state)
+        self._initial_state = fast_deepcopy(self._world.initial_state)
         self._initial_state_hash = canonical_hash(self._initial_state)
         self._store = StateStore(self._initial_state)
         self._trace = []
@@ -195,8 +195,8 @@ class EnvRunner:
         self._truncated = False
         self._last_verification = None
 
-        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
-        self._initial_visible_state = copy.deepcopy(visible)
+        visible = fast_deepcopy(self._backend.visible_state(self._store.read(), self._task))
+        self._initial_visible_state = fast_deepcopy(visible)
         return Observation(
             step_index=0,
             message=self._task.instruction,
@@ -258,7 +258,7 @@ class EnvRunner:
 
         parsed = action if isinstance(action, Action) else Action.model_validate(action)
         # Copy arguments so external mutations to the caller's dict cannot alter recorded trace.
-        parsed = parsed.model_copy(update={"arguments": copy.deepcopy(parsed.arguments)})
+        parsed = parsed.model_copy(update={"arguments": fast_deepcopy(parsed.arguments)})
         hash_before = self._store.hash()
 
         validation_error = self._validate_action(parsed)
@@ -297,8 +297,8 @@ class EnvRunner:
         self._terminated = terminated
         self._truncated = truncated
 
-        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
-        tool_payload_copy = copy.deepcopy(tool_payload)
+        visible = fast_deepcopy(self._backend.visible_state(self._store.read(), self._task))
+        tool_payload_copy = fast_deepcopy(tool_payload)
         msg = (
             f"Tool '{parsed.tool}' failed: {tool_error}"
             if tool_error
@@ -316,8 +316,8 @@ class EnvRunner:
         returned_obs = Observation(
             step_index=self._step_index,
             message=msg,
-            tool_result=copy.deepcopy(tool_payload_copy),
-            visible_state=copy.deepcopy(visible),
+            tool_result=fast_deepcopy(tool_payload_copy),
+            visible_state=fast_deepcopy(visible),
             available_tools=tuple(t.name for t in self._world_spec.tools),
             done=self.is_done,
             error=tool_error,
@@ -389,18 +389,18 @@ class EnvRunner:
             )
 
         snapshot_before_verify = self._store.hash()
-        initial_copy = copy.deepcopy(self._initial_state)
+        initial_copy = fast_deepcopy(self._initial_state)
         final_copy = self._store.read()
         trace_copy = tuple(
             rec.model_copy(
                 update={
                     "action": rec.action.model_copy(
-                        update={"arguments": copy.deepcopy(rec.action.arguments)}
+                        update={"arguments": fast_deepcopy(rec.action.arguments)}
                     ),
                     "observation": rec.observation.model_copy(
                         update={
-                            "visible_state": copy.deepcopy(rec.observation.visible_state),
-                            "tool_result": copy.deepcopy(rec.observation.tool_result),
+                            "visible_state": fast_deepcopy(rec.observation.visible_state),
+                            "tool_result": fast_deepcopy(rec.observation.tool_result),
                         }
                     ),
                 }
@@ -409,15 +409,15 @@ class EnvRunner:
         )
         task_copy = self._task.model_copy(
             update={
-                "expected_state_patch": copy.deepcopy(self._task.expected_state_patch),
-                "verifier_config": copy.deepcopy(self._task.verifier_config),
+                "expected_state_patch": fast_deepcopy(self._task.expected_state_patch),
+                "verifier_config": fast_deepcopy(self._task.verifier_config),
                 "oracle_actions": tuple(
-                    a.model_copy(update={"arguments": copy.deepcopy(a.arguments)})
+                    a.model_copy(update={"arguments": fast_deepcopy(a.arguments)})
                     for a in self._task.oracle_actions
                 ),
                 "shortcut_probes": {
                     k: tuple(
-                        a.model_copy(update={"arguments": copy.deepcopy(a.arguments)})
+                        a.model_copy(update={"arguments": fast_deepcopy(a.arguments)})
                         for a in acts
                     )
                     for k, acts in self._task.shortcut_probes.items()
@@ -426,19 +426,19 @@ class EnvRunner:
         )
         spec_copy = self._world_spec.model_copy(
             update={
-                "metadata": copy.deepcopy(self._world_spec.metadata),
-                "state_schema": copy.deepcopy(self._world_spec.state_schema),
+                "metadata": fast_deepcopy(self._world_spec.metadata),
+                "state_schema": fast_deepcopy(self._world_spec.state_schema),
                 "tools": tuple(
                     t.model_copy(
                         update={
-                            "input_schema": copy.deepcopy(t.input_schema),
-                            "output_schema": copy.deepcopy(t.output_schema),
+                            "input_schema": fast_deepcopy(t.input_schema),
+                            "output_schema": fast_deepcopy(t.output_schema),
                         }
                     )
                     for t in self._world_spec.tools
                 ),
                 "policies": tuple(
-                    p.model_copy(update={"params": copy.deepcopy(p.params)})
+                    p.model_copy(update={"params": fast_deepcopy(p.params)})
                     for p in self._world_spec.policies
                 ),
             }
@@ -662,7 +662,7 @@ class EnvRunner:
         self._truncated = snapshot.truncated
         self._last_verification = None
 
-        visible = copy.deepcopy(self._backend.visible_state(self._store.read(), self._task))
+        visible = fast_deepcopy(self._backend.visible_state(self._store.read(), self._task))
         return Observation(
             step_index=self._step_index,
             message=f"Restored snapshot at step {self._step_index}.",
