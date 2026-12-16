@@ -48,6 +48,20 @@ _STDLIB_AND_DEPS_ROOTS: frozenset[str] = frozenset(sys.stdlib_module_names) | fr
         "referencing",
         "attrs",
         "annotated_types",
+        "gymnasium",
+        "numpy",
+        "scipy",
+        "pandas",
+        "torch",
+        "fastapi",
+        "starlette",
+        "httpx",
+        "websockets",
+        "mcp",
+        "openenv",
+        "uvicorn",
+        "gradio",
+        "yaml",
     }
 )
 
@@ -61,9 +75,34 @@ def _extract_allowed_mutation_prefixes(verifier_config: dict[str, Any]) -> list[
     return []
 
 
+def _is_installed_third_party_module(mod_name: str) -> bool:
+    """Return True if mod_name resolves to an installed site-packages/dist-packages library
+    (excluding env_factory.plugins.*, which must be pickled by value for isolated containers)."""
+    if mod_name == "env_factory.plugins" or mod_name.startswith("env_factory.plugins."):
+        return False
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return False
+    mod_file = getattr(mod, "__file__", None)
+    candidates: list[str] = []
+    if isinstance(mod_file, str) and mod_file:
+        candidates.append(mod_file)
+    mod_path = getattr(mod, "__path__", None)
+    if mod_path:
+        try:
+            candidates.extend(str(x) for x in mod_path if x)
+        except TypeError:
+            pass
+    for loc in candidates:
+        parts = Path(loc).parts
+        if "site-packages" in parts or "dist-packages" in parts:
+            return True
+    return False
+
+
 def _is_runtime_or_external_dep_module(mod_name: str) -> bool:
     if not mod_name or mod_name == "__main__":
-        return False
+        return True
     if mod_name == "env_factory":
         return True
     if any(mod_name == p or mod_name.startswith(f"{p}.") for p in _RUNTIME_MODULE_PREFIXES):
@@ -72,6 +111,8 @@ def _is_runtime_or_external_dep_module(mod_name: str) -> bool:
     if root.startswith("_"):
         return True
     if root in _STDLIB_AND_DEPS_ROOTS:
+        return True
+    if _is_installed_third_party_module(mod_name):
         return True
     return False
 

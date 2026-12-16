@@ -161,29 +161,36 @@ def _build_malformed_actions(spec: WorldSpec) -> list[tuple[str, Action]]:
 
     null_args: dict[str, Any] = {}
     huge_args: dict[str, Any] = {}
+    unicode_args: dict[str, Any] = {}
     wrong_type_args: dict[str, Any] = {}
     for pname, pschema in props.items():
         ptype = pschema.get("type", "string") if isinstance(pschema, dict) else "string"
         if ptype == "string":
             null_args[pname] = "bad\x00null\x00byte"
             huge_args[pname] = "A" * 65536
+            unicode_args[pname] = "café 🚀 \u202e\u200b\r\n"
             wrong_type_args[pname] = 123456
         elif ptype in ("integer", "number"):
             null_args[pname] = 1
             huge_args[pname] = 1
+            unicode_args[pname] = 1
             wrong_type_args[pname] = "not-a-number"
         elif ptype == "boolean":
             null_args[pname] = True
             huge_args[pname] = False
+            unicode_args[pname] = True
             wrong_type_args[pname] = ["wrong"]
         else:
             null_args[pname] = None
             huge_args[pname] = None
+            unicode_args[pname] = None
             wrong_type_args[pname] = 999
     if not null_args:
         null_args = {"payload": "bad\x00null"}
     if not huge_args:
         huge_args = {"payload": "A" * 65536}
+    if not unicode_args:
+        unicode_args = {"payload": "café 🚀 \u202e\u200b\r\n"}
     if not wrong_type_args:
         wrong_type_args = {req[0] if req else "bad": ["wrong_type"]}
 
@@ -193,6 +200,7 @@ def _build_malformed_actions(spec: WorldSpec) -> list[tuple[str, Action]]:
     return [
         ("null_byte_injection", Action(tool=target.name, arguments=null_args)),
         ("huge_string_payload", Action(tool=target.name, arguments=huge_args)),
+        ("unicode_edge_payload", Action(tool=target.name, arguments=unicode_args)),
         ("deeply_nested_json", Action(tool=target.name, arguments={"nested": _deep_nested_dict(40)})),
         ("nan_float_argument", Action(tool=target.name, arguments={"amount": float("nan")})),
         ("pos_inf_float_argument", Action(tool=target.name, arguments={"amount": float("inf")})),

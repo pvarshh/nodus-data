@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from env_factory.adapters import (
         GRPOBatchExporter,
         GymnasiumEnvAdapter,
+        GymnasiumVerticalPlugin,
         MCPToolBridge,
         PrimeVerifiersAdapter,
         SkyRLTextEnvAdapter,
@@ -154,6 +155,7 @@ if TYPE_CHECKING:
 _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
     "GRPOBatchExporter": ("env_factory.adapters.trainers", "GRPOBatchExporter"),
     "GymnasiumEnvAdapter": ("env_factory.adapters.gymnasium_adapter", "GymnasiumEnvAdapter"),
+    "GymnasiumVerticalPlugin": ("env_factory.adapters.gymnasium_adapter", "GymnasiumVerticalPlugin"),
     "MCPToolBridge": ("env_factory.adapters.mcp_adapter", "MCPToolBridge"),
     "PrimeVerifiersAdapter": ("env_factory.adapters.trainers", "PrimeVerifiersAdapter"),
     "SkyRLTextEnvAdapter": ("env_factory.adapters.trainers", "SkyRLTextEnvAdapter"),
@@ -221,6 +223,7 @@ __all__ = [
     "GRPOBatchExporter",
     "GraderAuditReport",
     "GymnasiumEnvAdapter",
+    "GymnasiumVerticalPlugin",
     "LedgerOpsPlugin",
     "TreasuryClearingOpsPlugin",
     "MCPToolBridge",
