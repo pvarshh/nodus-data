@@ -115,6 +115,7 @@ class EnterpriseTaskGen(TaskGen):
             if aid not in seen_accounts and needs_acct_read:
                 seen_accounts.add(aid)
                 oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                required_tools.append("crm_get_account")
             required_tools.extend(["crm_get_ticket", "crm_get_customer", "crm_verify_customer_identity"])
 
             # Step 2: Verify caller identity against CRM customer record.
@@ -583,6 +584,8 @@ class EnterpriseTaskGen(TaskGen):
                     oracle_actions.append(Action(tool="crm_get_account", arguments={"account_id": aid}))
                 oracle_actions.append(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
                 required_tools.append("billing_get_invoice")
+                if not inv.get("contract_entitled_tier"):
+                    required_tools.append("crm_get_account")
 
                 _allow(f"crm.accounts.{aid}.tier")
                 _allow(f"crm.accounts.{aid}.sla_hours")
@@ -1014,7 +1017,7 @@ class EnterpriseTaskGen(TaskGen):
             verifier_config={
                 "allowed_mutation_prefixes": sorted(allowed_prefixes),
                 "ticket_expectations": ticket_expectations,
-                "required_tools": list(dict.fromkeys([*required_tools, *(["crm_get_account"] if seen_accounts else []), "submit"])),
+                "required_tools": list(dict.fromkeys([*required_tools, "submit"])),
                 "ordered_subsequence": ordered_subsequence,
                 "scenario": scenario,
                 "difficulty_tier_name": tier_label,

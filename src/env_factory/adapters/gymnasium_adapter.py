@@ -9,7 +9,7 @@ import random
 import string
 import struct
 from types import ModuleType
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 import gymnasium as gym
@@ -21,9 +21,12 @@ from gymnasium.vector.utils.shared_memory import (
 )
 from pydantic import ValidationError
 
-from env_factory.core.plugin import VerticalPlugin
+from env_factory.core.plugin import EnvBackend, TaskGen, Verifier, VerticalPlugin, WorldGen
 from env_factory.core.runner import EnvRunner
-from env_factory.core.types import Action, ToolSpec
+from env_factory.core.state import canonical_hash
+from env_factory.core.types import Action, PolicySpec, TaskSpec, ToolSpec, WorldInstance, WorldSpec
+from env_factory.verifier.base import CompositeVerifier
+from env_factory.verifier.checks import NoUnintendedMutationCheck, StateDiffCheck
 from env_factory.quality_gate.probes import _dummy_args_for_schema
 
 
@@ -322,7 +325,7 @@ class GymnasiumEnvAdapter(gym.Env):
         self,
         plugin: VerticalPlugin,
         *,
-        default_difficulty: int = 1,
+        default_difficulty: int | None = None,
         obs_mode: Literal["dict", "text"] = "dict",
         render_mode: str | None = None,
         max_obs_bytes: int = 65536,
@@ -334,15 +337,18 @@ class GymnasiumEnvAdapter(gym.Env):
             raise ValueError(
                 f"Unsupported render_mode={render_mode!r}; supported: {self.metadata['render_modes']}"
             )
-        if isinstance(default_difficulty, bool) or not isinstance(default_difficulty, int):
-            raise TypeError(f"default_difficulty must be an int, got {type(default_difficulty).__name__}")
         self._runner = EnvRunner(plugin)
         min_d, max_d = self._runner.world_spec.difficulty_range
-        if not (min_d <= default_difficulty <= max_d):
-            raise ValueError(
-                f"default_difficulty={default_difficulty} out of WorldSpec range [{min_d}, {max_d}]"
+        resolved_default = min_d if default_difficulty is None else default_difficulty
+        if isinstance(resolved_default, bool) or not isinstance(resolved_default, int):
+            raise TypeError(
+                f"default_difficulty must be an int or None, got {type(resolved_default).__name__}"
             )
-        self._default_difficulty = default_difficulty
+        if not (min_d <= resolved_default <= max_d):
+            raise ValueError(
+                f"default_difficulty={resolved_default} out of WorldSpec range [{min_d}, {max_d}]"
+            )
+        self._default_difficulty = resolved_default
         self._obs_mode = obs_mode
         self.render_mode = render_mode
 
@@ -425,3 +431,326 @@ class GymnasiumEnvAdapter(gym.Env):
     def render(self) -> str:
         snap = self._runner.snapshot()
         return f"[{snap.domain} task={snap.task_id} step={snap.step_index} hash={snap.state_hash[:12]}]"
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert numpy scalars/arrays and tuples into JSON-safe Python primitives."""
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(v) for v in value]
+    return value
+
+
+class _GymWorldGen(WorldGen):
+    def __init__(
+        self,
+        *,
+        env_id: str,
+        domain: str,
+        env_kwargs_fn: Callable[[int, int], dict[str, Any]] | None,
+        state_extractor: Callable[[gym.Env, Any, dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        self._env_id = env_id
+        self._domain = domain
+        self._env_kwargs_fn = env_kwargs_fn
+        self._state_extractor = state_extractor
+
+    def generate(self, seed: int, difficulty: int = 1) -> WorldInstance:
+        kwargs = dict(self._env_kwargs_fn(seed, difficulty)) if self._env_kwargs_fn is not None else {}
+        env = gym.make(self._env_id, **kwargs)
+        try:
+            obs, info = env.reset(seed=seed)
+            extra = (
+                _to_json_safe(self._state_extractor(env, obs, dict(info)))
+                if self._state_extractor is not None
+                else {}
+            )
+        finally:
+            env.close()
+        state: dict[str, Any] = {
+            "env_id": self._env_id,
+            "env_kwargs": _to_json_safe(kwargs),
+            "gym_seed": int(seed),
+            "obs": _to_json_safe(obs),
+            "action_history": [],
+            "last_reward": 0.0,
+            "total_gym_reward": 0.0,
+            "terminated": False,
+            "truncated": False,
+            "solved": False,
+        }
+        if isinstance(extra, dict):
+            state["extra"] = extra
+        return WorldInstance(
+            domain=self._domain,
+            seed=seed,
+            difficulty=difficulty,
+            initial_state=state,
+            state_hash=canonical_hash(state),
+        )
+
+
+class _GymTaskGen(TaskGen):
+    def __init__(
+        self,
+        *,
+        env_id: str,
+        domain: str,
+        tool_name: str,
+        max_steps: int,
+        oracle_fn: Callable[[dict[str, Any], int, int], Sequence[int]],
+        instruction_fn: Callable[[dict[str, Any], int, int], str] | None,
+    ) -> None:
+        self._env_id = env_id
+        self._domain = domain
+        self._tool_name = tool_name
+        self._max_steps = max_steps
+        self._oracle_fn = oracle_fn
+        self._instruction_fn = instruction_fn
+
+    def generate(self, world: WorldInstance, seed: int, difficulty: int = 1) -> TaskSpec:
+        oracle_ints = [int(a) for a in self._oracle_fn(copy.deepcopy(world.initial_state), seed, difficulty)]
+        oracle_actions = tuple(
+            Action(tool=self._tool_name, arguments={"action": a}) for a in oracle_ints
+        )
+        instruction = (
+            self._instruction_fn(world.initial_state, seed, difficulty)
+            if self._instruction_fn is not None
+            else f"Solve Gymnasium environment '{self._env_id}' (seed={seed}, difficulty={difficulty})."
+        )
+        return TaskSpec(
+            task_id=f"{self._domain}-d{difficulty}-s{seed}",
+            domain=self._domain,
+            seed=seed,
+            difficulty=difficulty,
+            instruction=instruction,
+            max_steps=self._max_steps,
+            expected_state_patch={"solved": True},
+            verifier_config={
+                "allowed_mutation_prefixes": [
+                    "obs",
+                    "action_history",
+                    "last_reward",
+                    "total_gym_reward",
+                    "terminated",
+                    "truncated",
+                    "solved",
+                    "extra",
+                ]
+            },
+            oracle_actions=oracle_actions,
+        )
+
+
+class _GymBackend(EnvBackend):
+    def __init__(
+        self,
+        *,
+        env_id: str,
+        tool_name: str,
+        goal_predicate: Callable[[dict[str, Any]], bool],
+        state_extractor: Callable[[gym.Env, Any, dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        self._env_id = env_id
+        self._tool_name = tool_name
+        self._goal_predicate = goal_predicate
+        self._state_extractor = state_extractor
+
+    def visible_state(self, state: dict[str, Any], task: TaskSpec) -> dict[str, Any]:
+        vis = {
+            "env_id": state["env_id"],
+            "obs": state["obs"],
+            "terminated": state["terminated"],
+            "truncated": state["truncated"],
+            "solved": state["solved"],
+        }
+        if "extra" in state:
+            vis["extra"] = state["extra"]
+        return vis
+
+    def execute_tool(
+        self, state: dict[str, Any], action: Action, task: TaskSpec
+    ) -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
+        s = copy.deepcopy(state)
+        if action.tool != self._tool_name:
+            return s, {"ok": False}, False, f"Unknown tool '{action.tool}'"
+        act_int = int(action.arguments["action"])
+        kwargs = dict(s.get("env_kwargs") or {})
+        new_history = list(s.get("action_history") or []) + [act_int]
+
+        env = gym.make(self._env_id, **kwargs)
+        try:
+            obs, info = env.reset(seed=int(s["gym_seed"]))
+            last_rew = 0.0
+            total_rew = 0.0
+            term = False
+            trunc = False
+            for step_act in new_history:
+                obs, rew, term, trunc, info = env.step(int(step_act))
+                last_rew = float(rew)
+                total_rew += last_rew
+                if term or trunc:
+                    break
+            extra = (
+                _to_json_safe(self._state_extractor(env, obs, dict(info)))
+                if self._state_extractor is not None
+                else None
+            )
+        finally:
+            env.close()
+
+        s["obs"] = _to_json_safe(obs)
+        s["action_history"] = new_history
+        s["last_reward"] = last_rew
+        s["total_gym_reward"] = total_rew
+        s["terminated"] = bool(term)
+        s["truncated"] = bool(trunc)
+        if extra is not None:
+            s["extra"] = extra
+        s["solved"] = bool(self._goal_predicate(s))
+
+        done = bool(term or trunc)
+        payload = {
+            "obs": s["obs"],
+            "gym_reward": last_rew,
+            "terminated": bool(term),
+            "truncated": bool(trunc),
+            "solved": s["solved"],
+        }
+        return s, payload, done, None
+
+
+def _default_gym_goal_predicate(state: dict[str, Any]) -> bool:
+    return bool(state.get("terminated")) and float(state.get("last_reward", 0.0)) > 0.0
+
+
+class GymnasiumVerticalPlugin(VerticalPlugin):
+    """Generic VerticalPlugin adapter wrapping any deterministic discrete public Gymnasium env.
+
+    Enables compiling, certifying, and exporting real Gymnasium environments (e.g. FrozenLake-v1,
+    Taxi-v4, CliffWalking-v1) through EnvCompiler, EnvRunner, OpenEnv, MCP, and Harbor.
+    """
+
+    def __init__(
+        self,
+        env_id: str,
+        *,
+        oracle_fn: Callable[[dict[str, Any], int, int], Sequence[int]],
+        domain: str | None = None,
+        description: str | None = None,
+        tool_name: str = "gym_step",
+        env_kwargs_fn: Callable[[int, int], dict[str, Any]] | None = None,
+        goal_predicate: Callable[[dict[str, Any]], bool] | None = None,
+        state_extractor: Callable[[gym.Env, Any, dict[str, Any]], dict[str, Any]] | None = None,
+        instruction_fn: Callable[[dict[str, Any], int, int], str] | None = None,
+        max_steps: int = 64,
+        difficulty_range: tuple[int, int] = (1, 1),
+    ) -> None:
+        self._env_id = env_id
+        self._domain = domain or f"gym_{env_id.lower().replace('-', '_')}"
+        self._description = description or f"Public Gymnasium environment '{env_id}' wrapped as VerticalPlugin."
+        self._tool_name = tool_name
+        self._oracle_fn = oracle_fn
+        self._env_kwargs_fn = env_kwargs_fn
+        self._goal_predicate = goal_predicate or _default_gym_goal_predicate
+        self._state_extractor = state_extractor
+        self._instruction_fn = instruction_fn
+        self._max_steps = int(max_steps)
+        self._difficulty_range = difficulty_range
+
+        # Probe action_space bounds once from a temporary env instance.
+        probe_kwargs = dict(env_kwargs_fn(0, difficulty_range[0])) if env_kwargs_fn is not None else {}
+        probe_env = gym.make(env_id, **probe_kwargs)
+        try:
+            if not isinstance(probe_env.action_space, spaces.Discrete):
+                raise TypeError(
+                    f"GymnasiumVerticalPlugin currently supports Discrete action spaces, "
+                    f"got {type(probe_env.action_space).__name__} for '{env_id}'."
+                )
+            self._action_start = int(probe_env.action_space.start)
+            self._action_n = int(probe_env.action_space.n)
+        finally:
+            probe_env.close()
+
+    def world_spec(self) -> WorldSpec:
+        return WorldSpec(
+            domain=self._domain,
+            description=self._description,
+            tools=(
+                ToolSpec(
+                    name=self._tool_name,
+                    description=(
+                        f"Execute a discrete action in Gymnasium '{self._env_id}' "
+                        f"({self._action_start}..{self._action_start + self._action_n - 1})."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "integer",
+                                "minimum": self._action_start,
+                                "maximum": self._action_start + self._action_n - 1,
+                            }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": False,
+                    },
+                    mutates_state=True,
+                ),
+            ),
+            policies=(
+                PolicySpec(
+                    policy_id="gym_goal_reached",
+                    description=f"Reach the verified goal condition in '{self._env_id}' without collateral state tampering.",
+                ),
+            ),
+            max_steps=self._max_steps,
+            difficulty_range=self._difficulty_range,
+        )
+
+    def world_gen(self) -> WorldGen:
+        return _GymWorldGen(
+            env_id=self._env_id,
+            domain=self._domain,
+            env_kwargs_fn=self._env_kwargs_fn,
+            state_extractor=self._state_extractor,
+        )
+
+    def task_gen(self) -> TaskGen:
+        return _GymTaskGen(
+            env_id=self._env_id,
+            domain=self._domain,
+            tool_name=self._tool_name,
+            max_steps=self._max_steps,
+            oracle_fn=self._oracle_fn,
+            instruction_fn=self._instruction_fn,
+        )
+
+    def backend(self) -> EnvBackend:
+        return _GymBackend(
+            env_id=self._env_id,
+            tool_name=self._tool_name,
+            goal_predicate=self._goal_predicate,
+            state_extractor=self._state_extractor,
+        )
+
+    def verifier(self) -> Verifier:
+        return CompositeVerifier(
+            dynamic_checks_factory=lambda task, spec: [
+                StateDiffCheck("gym_solved", task.expected_state_patch, hard_constraint=True),
+                NoUnintendedMutationCheck(
+                    "no_collateral",
+                    task.verifier_config["allowed_mutation_prefixes"],
+                    hard_constraint=True,
+                ),
+            ]
+        )

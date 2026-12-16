@@ -1111,7 +1111,11 @@ def _is_set_expr(node: ast.AST, set_vars: set[str]) -> bool:
     return False
 
 
-def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
+def audit_verifier_source(
+    source: str,
+    *,
+    external_module_aliases: dict[str, str] | None = None,
+) -> list[StaticAuditFinding]:
     """Run static AST audit on Python verifier source code."""
     clean_source = textwrap.dedent(source)
     tree = ast.parse(clean_source)
@@ -1125,7 +1129,7 @@ def audit_verifier_source(source: str) -> list[StaticAuditFinding]:
             findings.append(StaticAuditFinding(rule_id, severity, line, message))
 
     # Pass 1: collect imports, simple/walrus/annotated assignment aliases, set vars, and Path vars.
-    module_aliases: dict[str, str] = {}
+    module_aliases: dict[str, str] = dict(external_module_aliases or {})
     symbol_aliases: dict[str, str] = {}
     set_vars: set[str] = set()
     path_vars: set[str] = set()
@@ -1667,6 +1671,15 @@ def _audit_code_object(code_obj: Any, findings: list[StaticAuditFinding]) -> Non
                         f"Wall-clock reference '.{arg}' breaks verifier determinism.",
                     )
                 )
+            elif op in {"LOAD_ATTR", "LOAD_METHOD"} and arg == "random":
+                findings.append(
+                    StaticAuditFinding(
+                        "NO_RANDOM",
+                        "error",
+                        line,
+                        "Non-deterministic '.random' attribute access breaks verifier determinism.",
+                    )
+                )
     for const in getattr(code_obj, "co_consts", ()):
         if inspect.iscode(const):
             _audit_code_object(const, findings)
@@ -1682,21 +1695,71 @@ def _fallback_bytecode_audit(target: Any, findings: list[StaticAuditFinding]) ->
                 _audit_code_object(member.__code__, findings)
 
 
+def _offset_findings(raw: list[StaticAuditFinding], first_lineno: int) -> list[StaticAuditFinding]:
+    if first_lineno <= 1:
+        return raw
+    offset = first_lineno - 1
+    return [
+        StaticAuditFinding(
+            f.rule_id,
+            f.severity,
+            (f.line + offset) if f.line > 0 else f.line,
+            f.message,
+        )
+        for f in raw
+    ]
+
+
+def _extract_module_aliases_from_target(target: Any) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    fn_globals = getattr(target, "__globals__", None)
+    if isinstance(fn_globals, dict):
+        for name, val in fn_globals.items():
+            if inspect.ismodule(val):
+                mod_name = getattr(val, "__name__", None)
+                if isinstance(mod_name, str) and mod_name:
+                    aliases[name] = mod_name
+    elif inspect.isclass(target):
+        mod = sys.modules.get(getattr(target, "__module__", "") or "")
+        if mod is not None:
+            for name, val in vars(mod).items():
+                if inspect.ismodule(val):
+                    mod_name = getattr(val, "__name__", None)
+                    if isinstance(mod_name, str) and mod_name:
+                        aliases[name] = mod_name
+    return aliases
+
+
 def _audit_single_target(target: Any, findings: list[StaticAuditFinding]) -> None:
     try:
-        source = inspect.getsource(target)
+        lines, first_lineno = inspect.getsourcelines(target)
+        source = "".join(lines)
     except (OSError, TypeError):
         _fallback_bytecode_audit(target, findings)
         return
+    ext_aliases = _extract_module_aliases_from_target(target)
     try:
-        findings.extend(audit_verifier_source(source))
+        findings.extend(
+            _offset_findings(
+                audit_verifier_source(source, external_module_aliases=ext_aliases),
+                first_lineno,
+            )
+        )
     except SyntaxError:
         idx = source.find("lambda")
         if idx != -1:
             candidate = source[idx:].strip()
             for _ in range(16):
                 try:
-                    findings.extend(audit_verifier_source(f"_anon = {candidate}\n"))
+                    findings.extend(
+                        _offset_findings(
+                            audit_verifier_source(
+                                f"_anon = {candidate}\n",
+                                external_module_aliases=ext_aliases,
+                            ),
+                            first_lineno,
+                        )
+                    )
                     return
                 except SyntaxError:
                     if candidate and candidate[-1] in ",)]}":
@@ -1707,7 +1770,7 @@ def _audit_single_target(target: Any, findings: list[StaticAuditFinding]) -> Non
 
 
 _SAFE_THIRD_PARTY_ROOTS: frozenset[str] = frozenset(
-    {"pydantic", "pydantic_core", "jsonschema", "typing_extensions", "referencing", "attrs"}
+    {"pydantic", "pydantic_core", "jsonschema", "typing_extensions", "referencing", "attrs", "numpy"}
 )
 _POSIX_OS_MODULES: frozenset[str] = frozenset({"posix", "nt"})
 
@@ -1729,6 +1792,16 @@ def _check_runtime_policy(item: Any, findings: list[StaticAuditFinding]) -> bool
     if inspect.ismodule(item):
         mod_name = getattr(item, "__name__", "") or ""
         root = mod_name.split(".")[0]
+        if mod_name == "numpy.random" or mod_name.startswith("numpy.random."):
+            findings.append(
+                StaticAuditFinding(
+                    "NO_RANDOM",
+                    "error",
+                    0,
+                    "Verifiers must be deterministic and not use numpy.random.",
+                )
+            )
+            return True
         if mod_name in _FORBIDDEN_SUBMODULE_IMPORTS:
             rule_id, msg = _FORBIDDEN_SUBMODULE_IMPORTS[mod_name]
             findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
@@ -1771,6 +1844,16 @@ def _check_runtime_policy(item: Any, findings: list[StaticAuditFinding]) -> bool
                 return True
             return False
 
+        if mod_name == "numpy.random" or mod_name.startswith("numpy.random."):
+            findings.append(
+                StaticAuditFinding(
+                    "NO_RANDOM",
+                    "error",
+                    0,
+                    "Verifiers must be deterministic and not use numpy.random.",
+                )
+            )
+            return True
         if mod_name in _FORBIDDEN_SUBMODULE_IMPORTS:
             rule_id, msg = _FORBIDDEN_SUBMODULE_IMPORTS[mod_name]
             findings.append(StaticAuditFinding(rule_id, "error", 0, msg))
@@ -1832,6 +1915,8 @@ def audit_verifier_object(obj: Any) -> list[StaticAuditFinding]:
 
     def _is_safe_library_module(mod_name: str) -> bool:
         if not mod_name:
+            return False
+        if mod_name == "numpy.random" or mod_name.startswith("numpy.random."):
             return False
         if _is_framework_internal(mod_name):
             return True
