@@ -84,8 +84,13 @@ def test_fix2_fraud_deny_before_security_escalation_passes(seed: int) -> None:
     runner.reset(seed=seed, difficulty=4)
     acts = list(runner.current_task.oracle_actions)
 
-    i_esc = next(i for i, a in enumerate(acts) if a.tool == "iam_escalate_incident")
-    i_stat = next(i for i, a in enumerate(acts) if a.tool == "crm_update_ticket_status")
+    i_esc = next(i for i, a in enumerate(acts) if a.tool == "iam_escalate_incident" and a.arguments.get("queue") == "security_fraud")
+    fraud_tid = acts[i_esc].arguments["ticket_id"]
+    i_stat = next(
+        i
+        for i, a in enumerate(acts)
+        if a.tool == "crm_update_ticket_status" and a.arguments.get("ticket_id") == fraud_tid
+    )
     acts[i_esc], acts[i_stat] = acts[i_stat], acts[i_esc]
 
     runner.reset(seed=seed, difficulty=4)
@@ -104,7 +109,7 @@ def test_fix2_fraud_security_invariants_remain_airtight() -> None:
     runner.reset(seed=34000, difficulty=4)
     acts = list(runner.current_task.oracle_actions)
     i_ver = next(i for i, a in enumerate(acts) if a.tool == "crm_verify_customer_identity")
-    i_esc = next(i for i, a in enumerate(acts) if a.tool == "iam_escalate_incident")
+    i_esc = next(i for i, a in enumerate(acts) if a.tool == "iam_escalate_incident" and a.arguments.get("queue") == "security_fraud")
     esc_act = acts.pop(i_esc)
     acts.insert(i_ver, esc_act)
     runner.reset(seed=34000, difficulty=4)

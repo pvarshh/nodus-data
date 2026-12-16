@@ -496,7 +496,7 @@ def build_enterprise_world_spec() -> WorldSpec:
                 severity="hard",
             ),
         ),
-        max_steps=60,
+        max_steps=72,
         difficulty_range=(1, 5),
         metadata={
             "kind": "production_vertical",

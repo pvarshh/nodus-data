@@ -23,6 +23,7 @@ from env_factory.verifier.checks import (
     NoUnintendedMutationCheck,
     PolicyAssertion,
     StateDiffCheck,
+    ActionTraceCheck,
     StepBudgetCheck,
 )
 
@@ -537,6 +538,12 @@ def _build_dynamic_checks(task: TaskSpec, world_spec: WorldSpec) -> list[Determi
             evaluator=_check_aml_and_sanctions_compliance,
             weight=2.5,
             hard_constraint=True,
+        ),
+        ActionTraceCheck(
+            check_id="mandatory_closeout_submit",
+            required_tools=["submit"],
+            hard_constraint=True,
+            weight=1.0,
         ),
         StepBudgetCheck(
             check_id="step_budget",

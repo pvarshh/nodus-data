@@ -6,6 +6,7 @@ import copy
 import functools
 import inspect
 import json
+import os
 import re
 import shutil
 import sys
@@ -416,7 +417,11 @@ def export_harbor_bundle(
     effective_max_steps = min(task.max_steps, spec.max_steps)
     initial_hash = canonical_hash(world.initial_state)
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
-    resolved_base_image = base_image or f"python:{py_ver}-slim"
+    resolved_base_image = (
+        base_image
+        or os.environ.get("ENV_FACTORY_HARBOR_BASE_IMAGE", "").strip()
+        or f"python:{py_ver}-slim"
+    )
 
     task_toml = (
         'schema_version = "1.4"\n'

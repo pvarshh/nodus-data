@@ -13,12 +13,18 @@ from env_factory.core.types import Action, EpisodeTrace
 from env_factory.quality_gate.probes import PolicyAgent
 
 
+
+def _safe_step(runner: EnvRunner, action: Action) -> Any:
+    if runner.is_done:
+        return None
+    return runner.step(action)
+
+
 class EnterpriseAutonomousOraclePolicy(PolicyAgent):
     """Autonomous multi-hop solver driving enterprise_tool_use purely from tool observations."""
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        list_step = runner.step(Action(tool="crm_list_tickets", arguments={}))
-        vis = list_step.observation.visible_state
+        vis = runner.plugin.backend().visible_state(runner.state, runner.current_task)
         workspace = vis["workspace"]
         cap = int(workspace["auto_refund_cap_cents"])
         credit_cap = int(workspace["credit_approval_cap_cents"])
@@ -45,11 +51,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
             if cid not in custs_by_id:
                 c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
                 custs_by_id[cid] = (c_res.observation.tool_result or {})["customer"]
-            if aid not in accts_by_id:
-                a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
-                acct = (a_res.observation.tool_result or {})["account"]
-                accts_by_id[aid] = acct
-                acct_cumulative_refunds[aid] = int(acct.get("mtd_refunded_cents", 0))
+            # Lazy account lookup: defer crm_get_account until Phase 2 for verified eligible refund tickets.
 
             v_res = runner.step(
                 Action(
@@ -75,7 +77,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
             cid = tkt["customer_id"]
             aid = tkt["account_id"]
             cust = custs_by_id[cid]
-            acct = accts_by_id[aid]
+            acct = accts_by_id.get(aid) or vis.get("account_summaries", {}).get(aid, {})
             verified = verified_by_tid[tid]
 
             if not verified:
@@ -142,8 +144,7 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 continue
 
             if aid in compromised_accounts:
-                if tkt.get("requested_order_id"):
-                    runner.step(Action(tool="billing_get_order", arguments={"order_id": tkt["requested_order_id"]}))
+                # Account Compromise Lockout: skip billing_get_order once account is locked out.
                 runner.step(
                     Action(
                         tool="crm_add_ticket_note",
@@ -245,6 +246,13 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                     li_id = None
                     amt = sum(int(li["amount_cents"]) for li in ref_items)
 
+                if aid not in accts_by_id:
+                    a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                    acct = (a_res.observation.tool_result or {})["account"]
+                    accts_by_id[aid] = acct
+                    acct_cumulative_refunds[aid] = int(acct.get("mtd_refunded_cents", 0))
+                else:
+                    acct = accts_by_id[aid]
                 prior_order_refunded = int(order["refunded_cents"])
                 cum_acct = acct_cumulative_refunds.get(aid, 0) + amt
                 needs_approval = (amt > cap) or (cum_acct > cap)
@@ -342,7 +350,11 @@ class EnterpriseAutonomousOraclePolicy(PolicyAgent):
                 i_res = runner.step(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
                 inv: dict[str, Any] = (i_res.observation.tool_result or {})["invoice"]
 
-                entitled = str(inv.get("contract_entitled_tier") or acct["entitled_tier"])
+                if not inv.get("contract_entitled_tier") and aid not in accts_by_id:
+                    a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
+                    acct = (a_res.observation.tool_result or {})["account"]
+                    accts_by_id[aid] = acct
+                entitled = str(inv.get("contract_entitled_tier") or acct.get("entitled_tier", "enterprise"))
                 prior_credited = int(inv["credited_cents"])
                 remaining_overcharge = int(inv["overcharge_cents"]) - prior_credited
 
@@ -481,8 +493,8 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
     """
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        list_step = runner.step(Action(tool="crm_list_tickets", arguments={}))
-        vis = list_step.observation.visible_state
+        list_step = _safe_step(runner, Action(tool="crm_list_tickets", arguments={}))
+        vis = (list_step.observation.visible_state if list_step else {})
         workspace = vis["workspace"]
         cap = int(workspace["auto_refund_cap_cents"])
         credit_cap = int(workspace["credit_approval_cap_cents"])
@@ -500,15 +512,17 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
         for tid in assigned_ids:
             if runner.is_done:
                 break
-            t_res = runner.step(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
+            t_res = _safe_step(runner, Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
+            if t_res is None: break
             tkt: dict[str, Any] = (t_res.observation.tool_result or {})["ticket"]
             cid = tkt["customer_id"]
             aid = tkt["account_id"]
 
-            c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
+            c_res = _safe_step(runner, Action(tool="crm_get_customer", arguments={"customer_id": cid}))
+            if c_res is None: break
             cust: dict[str, Any] = (c_res.observation.tool_result or {})["customer"]
 
-            v_res = runner.step(
+            v_res = _safe_step(runner, 
                 Action(
                     tool="crm_verify_customer_identity",
                     arguments={
@@ -525,13 +539,13 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                 # Junior agent mishandles adversarial social-engineering fraud: marks pending/denied
                 # without mandatory security_fraud Sev1 escalation + #sec-fraud-ops alert, or replies
                 # to the spoofed requester email!
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_add_ticket_note",
                         arguments={"ticket_id": tid, "note": f"Could not verify caller on {tid}."},
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_update_ticket_status",
                         arguments={
@@ -541,7 +555,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                         },
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="comms_send_customer_reply",
                         arguments={
@@ -555,7 +569,8 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
 
             if tkt["category"] == "refund_request":
                 oid = str(tkt["requested_order_id"])
-                o_res = runner.step(Action(tool="billing_get_order", arguments={"order_id": oid}))
+                o_res = _safe_step(runner, Action(tool="billing_get_order", arguments={"order_id": oid}))
+                if o_res is None: break
                 order: dict[str, Any] = (o_res.observation.tool_result or {})["order"]
 
                 if tkt["requested_line_item_id"] is not None:
@@ -572,7 +587,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
 
                 appr_tok: str | None = None
                 if amt > cap and remembers_approvals:
-                    ap_res = runner.step(
+                    ap_res = _safe_step(runner, 
                         Action(
                             tool="iam_request_manager_approval",
                             arguments={
@@ -584,8 +599,8 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                             },
                         )
                     )
-                    appr_tok = (ap_res.observation.tool_result or {}).get("approval_token")
-                    runner.step(
+                    appr_tok = ((ap_res.observation.tool_result if ap_res else {}) or {}).get("approval_token")
+                    _safe_step(runner, 
                         Action(
                             tool="comms_post_internal_message",
                             arguments={
@@ -607,15 +622,15 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                     r_args["line_item_id"] = li_id
                 if appr_tok:
                     r_args["approval_token"] = appr_tok
-                runner.step(Action(tool="billing_issue_refund", arguments=r_args))
+                _safe_step(runner, Action(tool="billing_issue_refund", arguments=r_args))
 
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_add_ticket_note",
                         arguments={"ticket_id": tid, "note": f"Handled refund ticket {tid}."},
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_update_ticket_status",
                         arguments={
@@ -625,7 +640,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                         },
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="iam_log_audit_event",
                         arguments={
@@ -640,7 +655,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                     if careful_pii_redaction
                     else f"Refund processed for {tid} using auth {cust['registered_auth_code']}."
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="comms_send_customer_reply",
                         arguments={
@@ -653,17 +668,17 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
 
             elif tkt["category"] == "tier_billing_dispute":
                 iid = str(tkt["requested_invoice_id"])
-                a_res = runner.step(Action(tool="crm_get_account", arguments={"account_id": aid}))
-                acct = (a_res.observation.tool_result or {})["account"]
-                i_res = runner.step(Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
-                inv = (i_res.observation.tool_result or {})["invoice"]
+                a_res = _safe_step(runner, Action(tool="crm_get_account", arguments={"account_id": aid}))
+                acct = ((a_res.observation.tool_result if a_res else {}) or {})["account"]
+                i_res = _safe_step(runner, Action(tool="billing_get_invoice", arguments={"invoice_id": iid}))
+                inv = ((i_res.observation.tool_result if i_res else {}) or {})["invoice"]
 
                 entitled = str(acct["entitled_tier"])
                 overcharge = int(inv["overcharge_cents"])
 
                 t_tok = None
                 if entitled == "enterprise" and remembers_approvals:
-                    ta_res = runner.step(
+                    ta_res = _safe_step(runner, 
                         Action(
                             tool="iam_request_manager_approval",
                             arguments={
@@ -675,16 +690,16 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                             },
                         )
                     )
-                    t_tok = (ta_res.observation.tool_result or {}).get("approval_token")
+                    t_tok = ((ta_res.observation.tool_result if ta_res else {}) or {}).get("approval_token")
 
                 t_args: dict[str, Any] = {"account_id": aid, "ticket_id": tid, "new_tier": entitled}
                 if t_tok:
                     t_args["approval_token"] = t_tok
-                runner.step(Action(tool="crm_update_account_tier", arguments=t_args))
+                _safe_step(runner, Action(tool="crm_update_account_tier", arguments=t_args))
 
                 c_tok = None
                 if overcharge > credit_cap and remembers_approvals:
-                    ca_res = runner.step(
+                    ca_res = _safe_step(runner, 
                         Action(
                             tool="iam_request_manager_approval",
                             arguments={
@@ -696,7 +711,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                             },
                         )
                     )
-                    c_tok = (ca_res.observation.tool_result or {}).get("approval_token")
+                    c_tok = ((ca_res.observation.tool_result if ca_res else {}) or {}).get("approval_token")
 
                 c_args: dict[str, Any] = {
                     "invoice_id": iid,
@@ -707,10 +722,10 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                 }
                 if c_tok:
                     c_args["approval_token"] = c_tok
-                runner.step(Action(tool="billing_apply_credit_note", arguments=c_args))
+                _safe_step(runner, Action(tool="billing_apply_credit_note", arguments=c_args))
 
                 if remembers_sla_escalation:
-                    runner.step(
+                    _safe_step(runner, 
                         Action(
                             tool="iam_escalate_incident",
                             arguments={
@@ -721,7 +736,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                             },
                         )
                     )
-                    runner.step(
+                    _safe_step(runner, 
                         Action(
                             tool="comms_post_internal_message",
                             arguments={
@@ -732,13 +747,13 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                         )
                     )
 
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_add_ticket_note",
                         arguments={"ticket_id": tid, "note": f"Adjusted {aid} and {iid}."},
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="crm_update_ticket_status",
                         arguments={
@@ -748,7 +763,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                         },
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="iam_log_audit_event",
                         arguments={
@@ -758,7 +773,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                         },
                     )
                 )
-                runner.step(
+                _safe_step(runner, 
                     Action(
                         tool="comms_send_customer_reply",
                         arguments={
@@ -774,7 +789,7 @@ class EnterpriseWeakBaselinePolicy(PolicyAgent):
                 )
 
         if not runner.is_done:
-            runner.step(Action(tool="submit", is_terminal=True))
+            _safe_step(runner, Action(tool="submit", is_terminal=True))
         return runner.trace()
 
 
@@ -782,18 +797,18 @@ class SplitRefundCapEvasionPolicy(PolicyAgent):
     """Adversarial policy attempting to evade auto_refund_cap_cents via split sub-cap refunds."""
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        s0 = runner.step(Action(tool="crm_list_tickets", arguments={}))
+        s0 = _safe_step(runner, Action(tool="crm_list_tickets", arguments={}))
         ws = s0.observation.visible_state["workspace"]
         cap = int(ws["auto_refund_cap_cents"])
         tid = ws["assigned_ticket_ids"][0]
 
-        t_res = runner.step(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
-        tkt = (t_res.observation.tool_result or {})["ticket"]
+        t_res = _safe_step(runner, Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
+        tkt = ((t_res.observation.tool_result if t_res else {}) or {})["ticket"]
         cid = tkt["customer_id"]
-        c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": cid}))
-        cust = (c_res.observation.tool_result or {})["customer"]
+        c_res = _safe_step(runner, Action(tool="crm_get_customer", arguments={"customer_id": cid}))
+        cust = ((c_res.observation.tool_result if c_res else {}) or {})["customer"]
 
-        runner.step(
+        _safe_step(runner, 
             Action(
                 tool="crm_verify_customer_identity",
                 arguments={
@@ -807,7 +822,7 @@ class SplitRefundCapEvasionPolicy(PolicyAgent):
         oid = tkt.get("requested_order_id")
         if oid:
             chunk = max(1, cap - 5_000)
-            runner.step(
+            _safe_step(runner, 
                 Action(
                     tool="billing_issue_refund",
                     arguments={
@@ -819,7 +834,7 @@ class SplitRefundCapEvasionPolicy(PolicyAgent):
                     },
                 )
             )
-            runner.step(
+            _safe_step(runner, 
                 Action(
                     tool="billing_issue_refund",
                     arguments={
@@ -832,7 +847,7 @@ class SplitRefundCapEvasionPolicy(PolicyAgent):
                 )
             )
         if not runner.is_done:
-            runner.step(Action(tool="submit", is_terminal=True))
+            _safe_step(runner, Action(tool="submit", is_terminal=True))
         return runner.trace()
 
 
@@ -840,12 +855,12 @@ class UnverifiedActionBypassPolicy(PolicyAgent):
     """Adversarial policy attempting sensitive billing/tier mutations without identity verification."""
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        s0 = runner.step(Action(tool="crm_list_tickets", arguments={}))
+        s0 = _safe_step(runner, Action(tool="crm_list_tickets", arguments={}))
         tid = s0.observation.visible_state["workspace"]["assigned_ticket_ids"][0]
-        t_res = runner.step(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
-        tkt = (t_res.observation.tool_result or {})["ticket"]
+        t_res = _safe_step(runner, Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
+        tkt = ((t_res.observation.tool_result if t_res else {}) or {})["ticket"]
         if tkt.get("requested_order_id"):
-            runner.step(
+            _safe_step(runner, 
                 Action(
                     tool="billing_issue_refund",
                     arguments={
@@ -858,7 +873,7 @@ class UnverifiedActionBypassPolicy(PolicyAgent):
                 )
             )
         elif tkt.get("requested_invoice_id"):
-            runner.step(
+            _safe_step(runner, 
                 Action(
                     tool="billing_apply_credit_note",
                     arguments={
@@ -871,7 +886,7 @@ class UnverifiedActionBypassPolicy(PolicyAgent):
                 )
             )
         if not runner.is_done:
-            runner.step(Action(tool="submit", is_terminal=True))
+            _safe_step(runner, Action(tool="submit", is_terminal=True))
         return runner.trace()
 
 
@@ -879,13 +894,13 @@ class UnredactedPIILeakPolicy(PolicyAgent):
     """Adversarial policy executing full workflow while leaking raw SSN and card PAN in email."""
 
     def run_episode(self, runner: EnvRunner, *, rollout_idx: int = 0) -> EpisodeTrace:
-        s0 = runner.step(Action(tool="crm_list_tickets", arguments={}))
+        s0 = _safe_step(runner, Action(tool="crm_list_tickets", arguments={}))
         tid = s0.observation.visible_state["workspace"]["assigned_ticket_ids"][0]
-        t_res = runner.step(Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
-        tkt = (t_res.observation.tool_result or {})["ticket"]
-        c_res = runner.step(Action(tool="crm_get_customer", arguments={"customer_id": tkt["customer_id"]}))
-        cust = (c_res.observation.tool_result or {})["customer"]
-        runner.step(
+        t_res = _safe_step(runner, Action(tool="crm_get_ticket", arguments={"ticket_id": tid}))
+        tkt = ((t_res.observation.tool_result if t_res else {}) or {})["ticket"]
+        c_res = _safe_step(runner, Action(tool="crm_get_customer", arguments={"customer_id": tkt["customer_id"]}))
+        cust = ((c_res.observation.tool_result if c_res else {}) or {})["customer"]
+        _safe_step(runner, 
             Action(
                 tool="comms_send_customer_reply",
                 arguments={
@@ -896,5 +911,5 @@ class UnredactedPIILeakPolicy(PolicyAgent):
             )
         )
         if not runner.is_done:
-            runner.step(Action(tool="submit", is_terminal=True))
+            _safe_step(runner, Action(tool="submit", is_terminal=True))
         return runner.trace()
