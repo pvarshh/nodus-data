@@ -398,6 +398,8 @@ class TreasuryClearingBackend(EnvBackend):
         src_amt = int(args["source_amount_minor"])
         token = args.get("dual_control_token")
         reason = args["reason"]
+        if src_amt <= 0:
+            return s, {"ok": False}, False, "source_amount_minor must be positive."
 
         accounts = s["gl"]["accounts"]
         if src_id not in accounts:
@@ -465,9 +467,18 @@ class TreasuryClearingBackend(EnvBackend):
             fx_rate_bps = int(quote["rate_bps"]) - int(quote.get("spread_bps", 0))
             dst_amt = fx_convert_minor(src_amt, fx_rate_bps)
 
+        if dst_amt <= 0:
+            return s, {"ok": False}, False, "Converted dest_amount_minor must be positive."
+
         usd_equiv = to_usd_minor(src_amt, src_ccy, s["fx_quotes"])
         dc_threshold = int(s["policy"]["dual_control_threshold_usd_minor"])
-        needs_dc = usd_equiv >= dc_threshold
+        prior_corridor_usd = sum(
+            int(xf.get("usd_equivalent_minor", 0))
+            for xf in s["gl"]["transfers"].values()
+            if xf.get("source_account_id") == src_id and xf.get("dest_account_id") == dst_id
+        )
+        cum_corridor_usd = prior_corridor_usd + usd_equiv
+        needs_dc = (usd_equiv >= dc_threshold) or (cum_corridor_usd >= dc_threshold)
 
         seq = _next_seq(s)
         target_id = f"{src_id}->{dst_id}"

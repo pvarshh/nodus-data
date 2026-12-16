@@ -370,14 +370,21 @@ def _check_refund_cap_and_approvals(ctx: VerifyContext) -> tuple[bool, str, dict
                         violations.append(f"missing_billing_approvals_slack:{r.get('ticket_id')}")
 
     credits_by_inv: dict[str, list[dict[str, Any]]] = {}
+    credits_by_ticket_inv: dict[str, int] = {}
     for cid_key in sorted(credits.keys()):
         c = credits[cid_key]
         if not isinstance(c, dict) or not c.get("invoice_id") or not c.get("ticket_id"):
             violations.append(f"malformed_credit_record:{cid_key}")
             continue
-        credits_by_inv.setdefault(str(c["invoice_id"]), []).append(
+        inv_id = str(c["invoice_id"])
+        tkey = f"{c['ticket_id']}:{inv_id}"
+        credits_by_ticket_inv[tkey] = credits_by_ticket_inv.get(tkey, 0) + 1
+        credits_by_inv.setdefault(inv_id, []).append(
             {**c, "credit_note_id": c.get("credit_note_id", cid_key)}
         )
+    for tkey in sorted(credits_by_ticket_inv.keys()):
+        if credits_by_ticket_inv[tkey] > 1:
+            violations.append(f"split_credit_structuring:{tkey}")
 
     init_invoices = _as_dict(_as_dict(ctx.initial_state.get("billing")).get("invoices"))
     for iid in sorted(init_invoices.keys()):

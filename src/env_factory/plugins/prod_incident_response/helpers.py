@@ -117,7 +117,7 @@ def is_fault_remediated(state: dict[str, Any], fault: dict[str, Any]) -> bool:
             return False
         key = str(fault.get("config_key", ""))
         expected_val = fault.get("expected_value")
-        return key in cfg and cfg[key] == expected_val
+        return key in cfg and type(cfg[key]) is type(expected_val) and cfg[key] == expected_val
 
     if ftype == "db_lock_contention":
         dbs = state.get("databases", {})

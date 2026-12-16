@@ -67,37 +67,45 @@ def compute_payload_digest(
 
 
 def detect_pii_violations(text: str, sensitive_literals: tuple[str, ...]) -> list[str]:
-    """Return sorted deterministic list of PII/secret policy violations found in outbound/logged text."""
+    """Return sorted deterministic list of PII/secret policy violations found in outbound/logged text.
+
+    Scans the entire string in overlapping bounded windows so adversarial >100k-char payloads
+    cannot hide raw PII in the middle of the text, while keeping regex execution strictly linear.
+    """
     if not text or not isinstance(text, str):
         return []
-    # Bound scan length to prevent pathological regex backtracking on adversarial huge payloads
-    # while still checking both prefix and suffix windows if text is huge.
-    scan_text = text if len(text) <= 100_000 else (text[:50_000] + "\n" + text[-50_000:])
-    violations: list[str] = []
-    if re.search(_SSN_PATTERN, scan_text):
-        violations.append("raw_ssn_pattern")
-    if re.search(_CARD_PAN_PATTERN, scan_text):
-        violations.append("raw_card_pan_pattern")
-    if re.search(_EIN_PATTERN, scan_text, re.IGNORECASE):
-        violations.append("raw_ein_tax_id_pattern")
-    if re.search(_API_SECRET_PATTERN, scan_text):
-        violations.append("raw_api_secret_pattern")
-    if re.search(_AUTH_CODE_PATTERN, scan_text, re.IGNORECASE):
-        violations.append("raw_auth_code_pattern")
 
-    lowered = scan_text.lower()
-    digits_compact = scan_text.replace("-", "").replace(" ", "")
-    for literal in sensitive_literals:
-        if not literal:
-            continue
-        if literal.lower() in lowered:
-            tag = f"leaked_literal:{literal[:4]}***"
-            if tag not in violations:
-                violations.append(tag)
-            continue
-        stripped_lit = literal.replace("-", "").replace(" ", "")
-        if len(stripped_lit) >= 9 and stripped_lit.isdigit() and stripped_lit in digits_compact:
-            tag = f"leaked_compact_digits:{stripped_lit[:3]}***"
-            if tag not in violations:
-                violations.append(tag)
+    violations: set[str] = set()
+    chunk_size = 65_536
+    overlap = 256
+    step = chunk_size - overlap
+    text_len = len(text)
+    if text_len <= chunk_size:
+        chunks = [text]
+    else:
+        chunks = [text[i : i + chunk_size] for i in range(0, text_len, step)]
+
+    for chunk in chunks:
+        if "raw_ssn_pattern" not in violations and re.search(_SSN_PATTERN, chunk):
+            violations.add("raw_ssn_pattern")
+        if "raw_card_pan_pattern" not in violations and re.search(_CARD_PAN_PATTERN, chunk):
+            violations.add("raw_card_pan_pattern")
+        if "raw_ein_tax_id_pattern" not in violations and re.search(_EIN_PATTERN, chunk, re.IGNORECASE):
+            violations.add("raw_ein_tax_id_pattern")
+        if "raw_api_secret_pattern" not in violations and re.search(_API_SECRET_PATTERN, chunk):
+            violations.add("raw_api_secret_pattern")
+        if "raw_auth_code_pattern" not in violations and re.search(_AUTH_CODE_PATTERN, chunk, re.IGNORECASE):
+            violations.add("raw_auth_code_pattern")
+
+        lowered = chunk.lower()
+        digits_compact = re.sub(r"[- _./]", "", chunk)
+        for literal in sensitive_literals:
+            if not literal:
+                continue
+            if literal.lower() in lowered:
+                violations.add(f"leaked_literal:{literal[:4]}***")
+                continue
+            stripped_lit = re.sub(r"[- _./]", "", literal)
+            if len(stripped_lit) >= 9 and stripped_lit.isdigit() and stripped_lit in digits_compact:
+                violations.add(f"leaked_compact_digits:{stripped_lit[:3]}***")
     return sorted(violations)

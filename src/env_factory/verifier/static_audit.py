@@ -13,6 +13,7 @@ import ast
 import dis
 import functools
 import inspect
+import math
 import string
 import sys
 import textwrap
@@ -1255,7 +1256,14 @@ def audit_verifier_source(
 
     # Pass 2: audit calls, names, attributes, subscripts, mutable state, control flow, and functions.
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float) and not math.isfinite(node.value):
+            _add(
+                "NON_FINITE_REWARD",
+                "error",
+                node.lineno,
+                f"Non-finite float literal ({node.value!r}) is forbidden in deterministic verifiers.",
+            )
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id in _FORBIDDEN_BARE_BUILTIN_LOADS:
                 rule_id, msg = _FORBIDDEN_BARE_BUILTIN_LOADS[node.id]
                 _add(rule_id, "error", node.lineno, msg)

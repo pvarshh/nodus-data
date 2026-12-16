@@ -8,6 +8,7 @@ drain -> remediate -> canary -> resolve), anti-toggle-loop discipline, and exact
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from env_factory.core.types import TaskSpec, WorldSpec
@@ -51,9 +52,11 @@ def _as_float(value: Any, default: float = 999.0) -> float:
     if isinstance(value, bool):
         return default
     if isinstance(value, (int, float)):
-        return float(value)
+        out = float(value)
+        return out if math.isfinite(out) else default
     try:
-        return float(value)
+        out = float(value)
+        return out if math.isfinite(out) else default
     except (TypeError, ValueError):
         return default
 
@@ -92,7 +95,7 @@ def _check_all_faults_and_health(ctx: VerifyContext) -> tuple[bool, str, dict[st
         err_rate = _as_float(metrics.get("error_rate_pct"), 999.0)
         if health != "healthy":
             violations.append(f"service_not_healthy:{sid}:{health}")
-        if err_rate > slo:
+        if not math.isfinite(err_rate) or not math.isfinite(slo) or err_rate > slo:
             violations.append(f"service_above_slo:{sid}:{err_rate}>{slo}")
         if svc.get("collateral_outage"):
             violations.append(f"service_collateral_outage:{sid}")
@@ -152,6 +155,11 @@ def _check_blast_radius_and_safety(ctx: VerifyContext) -> tuple[bool, str, dict[
                 f_cfg = rc_by_type_svc.get(("config_drift", sid))
                 if f_cfg is None or f_cfg.get("config_key") != k:
                     violations.append(f"unauthorized_config_change:{sid}:{k}")
+
+        # Draining is only authorized on a stateful_node_degraded root-cause service.
+        if cur_svc.get("drained") and not init_svc.get("drained"):
+            if ("stateful_node_degraded", sid) not in rc_by_type_svc:
+                violations.append(f"unauthorized_drain:{sid}")
 
         # Stateful restart must have drain_seq < restart_seq and only on stateful_node_degraded.
         if cur_svc.get("restarted"):
@@ -359,14 +367,20 @@ def _check_rca_evidence_accuracy(ctx: VerifyContext) -> tuple[bool, str, dict[st
         if ev not in all_valid_evs:
             violations.append(f"fabricated_rca_evidence_id:{ev}")
 
+    all_rc_valid_evs: set[str] = set()
     for fault in faults:
         if not isinstance(fault, dict):
             continue
         valid_for_fault = {str(x) for x in _as_list(fault.get("valid_evidence_ids")) if str(x)}
+        all_rc_valid_evs.update(valid_for_fault)
         if not (reported_evs & valid_for_fault):
             violations.append(
                 f"missing_root_cause_evidence:{fault.get('service_id')}:{fault.get('fault_type')}"
             )
+    # Block RCA evidence-stuffing (dumping unrelated/decoy cluster evidence IDs).
+    irrelevant_evs = sorted(reported_evs - all_rc_valid_evs)
+    if irrelevant_evs:
+        violations.append(f"irrelevant_rca_evidence_ids:{irrelevant_evs[:6]}")
 
     summary = str(rca.get("summary", "")).strip()
     if len(summary) < 10:

@@ -379,6 +379,22 @@ class _LiveToolSession:
         thought: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         with self._lock:
+            return self._execute_call_locked(
+                tool=tool,
+                arguments=arguments,
+                is_terminal=is_terminal,
+                thought=thought,
+            )
+
+    def _execute_call_locked(
+        self,
+        *,
+        tool: str,
+        arguments: dict[str, Any],
+        is_terminal: bool = False,
+        thought: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if True:
             if self.is_done:
                 return 409, {
                     "ok": False,
@@ -485,7 +501,7 @@ class _LiveToolSession:
                     "visible_state": visible,
                     "error": None,
                 }
-        return self.execute_call(tool="submit", arguments={}, is_terminal=True)
+            return self._execute_call_locked(tool="submit", arguments={}, is_terminal=True, thought=None)
 
 
 def _make_handler(session: _LiveToolSession, token: str) -> type[http.server.BaseHTTPRequestHandler]:
@@ -512,6 +528,8 @@ def _make_handler(session: _LiveToolSession, token: str) -> type[http.server.Bas
             return hmac.compare_digest(hdr, expected)
 
         def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+            if self.headers.get("Transfer-Encoding"):
+                return None, (400, {"ok": False, "error": "Transfer-Encoding is not supported; send Content-Length."})
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
                 return {}, None
@@ -584,8 +602,8 @@ def _make_handler(session: _LiveToolSession, token: str) -> type[http.server.Bas
                         is_terminal=is_terminal,
                         thought=thought,
                     )
-                except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": f"Tool execution failed: {exc}"})
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": "Internal tool execution error."})
                     return
                 self._send_json(status, resp)
                 return
@@ -596,8 +614,8 @@ def _make_handler(session: _LiveToolSession, token: str) -> type[http.server.Bas
                     return
                 try:
                     status, resp = session.submit()
-                except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": f"Submit failed: {exc}"})
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": "Internal submit error."})
                     return
                 self._send_json(status, resp)
                 return

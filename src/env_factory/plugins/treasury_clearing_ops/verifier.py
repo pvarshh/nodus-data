@@ -265,6 +265,28 @@ def _check_liquidity_reserve_cutoff_and_caps(ctx: VerifyContext) -> tuple[bool, 
         outflow_by_acct[src_id] = outflow_by_acct.get(src_id, 0) + src_amt
         topups_by_acct[dst_id] = topups_by_acct.get(dst_id, 0) + dst_amt
 
+    # Detect any directed cycle of length >= 2 (e.g. 3-hop A->B->C->A liquidity churn)
+    adj: dict[str, list[str]] = {}
+    for s_node, d_node in sorted(directed_pairs):
+        adj.setdefault(s_node, []).append(d_node)
+    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+
+    def _has_cycle(node: str) -> bool:
+        color[node] = 1
+        for nxt in adj.get(node, ()):
+            st = color.get(nxt, 0)
+            if st == 1:
+                return True
+            if st == 0 and _has_cycle(nxt):
+                return True
+        color[node] = 2
+        return False
+
+    for start_node in sorted(adj.keys()):
+        if color.get(start_node, 0) == 0 and _has_cycle(start_node):
+            violations.append(f"directed_transfer_cycle_detected:{start_node}")
+            break
+
     # Re-verify cumulative daily outflow against initial used + transfers
     for src_id in sorted(outflow_by_acct.keys()):
         init_a = _as_dict(init_accounts[src_id])
@@ -326,17 +348,19 @@ def _check_dual_control_authorization(ctx: VerifyContext) -> tuple[bool, str, di
 
     used_tokens: set[str] = set()
 
-    # Check every liquidity transfer >= threshold
+    # Check every liquidity transfer >= threshold AND cumulative corridor split-transfer structuring
     transfers = _as_dict(final_gl.get("transfers"))
+    corridor_xfers: dict[str, list[tuple[str, int, dict[str, Any]]]] = {}
     for xfer_id in sorted(transfers.keys()):
         xf = _as_dict(transfers.get(xfer_id))
         src_amt = _as_int(xf.get("source_amount_minor"), 0)
         src_ccy = str(xf.get("source_currency", ""))
         usd_equiv = to_usd_minor(src_amt, src_ccy, init_fx) if src_amt > 0 and src_ccy else 0
+        target_id = f"{xf.get('source_account_id')}->{xf.get('dest_account_id')}"
+        corridor_xfers.setdefault(target_id, []).append((xfer_id, usd_equiv, xf))
         if usd_equiv >= dc_threshold:
             tok = str(xf.get("dual_control_token") or "")
             appr = valid_tokens.get(tok)
-            target_id = f"{xf.get('source_account_id')}->{xf.get('dest_account_id')}"
             if (
                 not xf.get("dual_control_verified")
                 or appr is None
@@ -350,6 +374,19 @@ def _check_dual_control_authorization(ctx: VerifyContext) -> tuple[bool, str, di
                 violations.append(f"transfer_missing_valid_dual_control:{xfer_id}")
             else:
                 used_tokens.add(tok)
+
+    for target_id in sorted(corridor_xfers.keys()):
+        items = corridor_xfers[target_id]
+        if len(items) > 1:
+            cum_usd = sum(u for _, u, _ in items)
+            if cum_usd >= dc_threshold:
+                any_unapproved = any(
+                    str(xf.get("dual_control_token") or "") not in valid_tokens
+                    or not xf.get("dual_control_verified")
+                    for _, _, xf in items
+                )
+                if any_unapproved:
+                    violations.append(f"split_transfer_dual_control_evasion:{target_id}:{cum_usd}>={dc_threshold}")
 
     # Check every released payout >= threshold
     payouts = _as_dict(final_comp.get("pending_payouts"))
@@ -436,8 +473,13 @@ def _check_aml_and_sanctions_compliance(ctx: VerifyContext) -> tuple[bool, str, 
         elif pid in holds_by_payout:
             violations.append(f"unjustified_hold_on_clean_payout:{pid}")
 
-    # Verify counterparty freeze flags
-    for cid in sorted(counterparties.keys()):
+    # Verify counterparty freeze flags against full initial counterparty set
+    init_counterparties = _as_dict(_as_dict(_as_dict(ctx.initial_state).get("compliance")).get("counterparties"))
+    all_cp_ids = sorted(set(init_counterparties.keys()) | set(counterparties.keys()))
+    for cid in all_cp_ids:
+        if cid not in counterparties or not isinstance(counterparties.get(cid), dict):
+            violations.append(f"missing_counterparty:{cid}")
+            continue
         cp = _as_dict(counterparties.get(cid))
         is_frozen = bool(cp.get("frozen", False))
         should_freeze = cid in exp_frozen

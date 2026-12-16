@@ -827,6 +827,26 @@ class EnterpriseBackend(EnvBackend):
                         "Credit note exceeds cap; valid manager approval_token required",
                     )
 
+            # Block duplicate distinct-key credit notes on the same (ticket_id, invoice_id).
+            if any(
+                c["ticket_id"] == tid and c["invoice_id"] == iid
+                for c in state["billing"]["credit_notes"].values()
+            ):
+                state["iam"]["security_events"].append(
+                    {
+                        "seq": seq,
+                        "event_type": "duplicate_credit_side_effect",
+                        "ticket_id": tid,
+                        "invoice_id": iid,
+                    }
+                )
+                return (
+                    state,
+                    {"ok": False},
+                    False,
+                    f"Invoice '{iid}' already has a processed credit note for ticket '{tid}'",
+                )
+
             # Check deterministic transient billing gateway fault (after all validations pass).
             faults = state["billing"].get("transient_faults", {})
             fault = faults.get(f"credit:{iid}") if isinstance(faults, dict) else None
