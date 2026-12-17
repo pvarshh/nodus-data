@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 from typing import TYPE_CHECKING, Any
+
+try:
+    __version__ = importlib.metadata.version("env-factory")
+except importlib.metadata.PackageNotFoundError:  # pragma: no cover - uninstalled source fallback
+    __version__ = "0.1.0"
+
 
 from env_factory.core import (
     Action,
@@ -190,6 +197,7 @@ _LAZY_ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "__version__",
     "Action",
     "ActionTraceCheck",
     "AssertionResult",

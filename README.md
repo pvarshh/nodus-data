@@ -2,6 +2,39 @@
 
 Domain-agnostic synthetic RL environment factory built for fast, modular vertical plugins with deterministic verification, reviewed regression suites, grader auditing, automated quality gating, and native compatibility with open-source RL trainers and agent standards.
 
+## Installation
+
+Install the core package (minimal dependencies: `pydantic`, `jsonschema`, `cloudpickle`):
+
+```bash
+# From PyPI (once published)
+pip install env-factory
+
+# With optional adapters (Gymnasium, MCP, FastAPI/HTTP, WebSockets, local workspace)
+pip install "env-factory[adapters]"
+
+# With OpenEnv native runtime + Gradio web UI
+pip install "env-factory[openenv]"
+
+# Everything (adapters + openenv + dev tools)
+pip install "env-factory[all]"
+```
+
+Install directly from a GitHub Release wheel (no git checkout required):
+
+```bash
+pip install "https://github.com/<owner>/<repo>/releases/download/v0.1.0/env_factory-0.1.0-py3-none-any.whl"
+```
+
+For local development from a git checkout:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e ".[dev,openenv,adapters]"
+```
+
+See [docs/RELEASING.md](docs/RELEASING.md) for building wheels/sdists, cutting GitHub Releases, and configuring PyPI Trusted Publishing (OIDC).
+
 ## Quickstart
 
 ```bash
