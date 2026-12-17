@@ -402,7 +402,7 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
     except SuiteStoreError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return EXIT_CONFIG_ERROR
-    except (KeyError, ValueError, FileNotFoundError) as exc:
+    except (KeyError, ValueError, OSError, UnicodeDecodeError, RecursionError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return EXIT_CONFIG_ERROR
 

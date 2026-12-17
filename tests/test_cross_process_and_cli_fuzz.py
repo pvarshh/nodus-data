@@ -165,3 +165,23 @@ def test_cli_invalid_inputs_return_exit_2_without_traceback(
     if expect_json_stderr:
         err = json.loads(proc.stderr)
         assert "error" in err and isinstance(err["error"], str) and err["error"]
+
+
+def test_cli_regression_readonly_dir_returns_config_error_without_traceback(tmp_path: Path) -> None:
+    """env-factory regression init into a read-only parent must emit JSON error, never a raw traceback."""
+    import stat
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX read-only directory permissions")
+
+    ro_dir = tmp_path / "readonly_parent"
+    ro_dir.mkdir()
+    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        proc = _run_cli("regression", "init", str(ro_dir / "suite"), "--plugin", "ledger_ops")
+        assert proc.returncode == 4
+        assert "Traceback" not in proc.stderr
+        err = json.loads(proc.stderr)
+        assert "error" in err and isinstance(err["error"], str) and err["error"]
+    finally:
+        os.chmod(ro_dir, stat.S_IRWXU)
