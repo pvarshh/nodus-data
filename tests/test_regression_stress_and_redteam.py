@@ -821,18 +821,18 @@ def test_live_workspace_server_endpoints_security_and_concurrency(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# 8. Full End-to-End Data Lab Loop Proof
+# 8. Full End-to-End Regression Loop Proof
 # ---------------------------------------------------------------------------
 
 
-def test_full_end_to_end_data_lab_loop(tmp_path: Path) -> None:
-    """Prove the full Data Lab backbone loop:
+def test_full_end_to_end_regression_loop(tmp_path: Path) -> None:
+    """Prove the full regression backbone loop:
     LedgerOpsPlugin -> Touchstone suite -> hash-bound approval -> inject behavioral regression
     & reward-hacking exploit -> suite (exit 2) + training gate blocks training -> fix ->
     suite (exit 0) + training gate allows training + diff shows fixed + grader audit + stack comparison.
     """
-    suite_dir = tmp_path / "datalab-ledger"
-    ev_dir = tmp_path / "datalab-ev"
+    suite_dir = tmp_path / "env-factory-ledger"
+    ev_dir = tmp_path / "env-factory-ev"
     store = init_suite(
         suite_dir,
         target_kind="plugin",
@@ -844,7 +844,7 @@ def test_full_end_to_end_data_lab_loop(tmp_path: Path) -> None:
 
     # Approve all generated cases (oracle, noop, shortcut probes)
     for c in store.build_suite_report()["cases"]:
-        store.record_review(c["id"], decision="approve", reviewer="DataLabOwner", expected_sha256=c["sha256"])
+        store.record_review(c["id"], decision="approve", reviewer="SuiteOwner", expected_sha256=c["sha256"])
 
     # Baseline clean run passes
     r_clean = check_suite(suite_dir, evidence_dir=ev_dir)
