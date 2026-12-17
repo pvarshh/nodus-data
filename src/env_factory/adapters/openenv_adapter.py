@@ -10,6 +10,7 @@ import ctypes
 import functools
 import json
 import math
+import re
 import os
 import pickle
 import select
@@ -40,8 +41,42 @@ from env_factory.core.types import Action, Observation, Snapshot, StepResult
 # ---------------------------------------------------------------------------
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_MAX_JSON_DEPTH = 128
+
+
 def _reject_nonfinite_json(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant '{token}' is disallowed.")
+
+
+def _validate_json_value(value: Any, *, max_depth: int = _MAX_JSON_DEPTH) -> Any:
+    """Iteratively validate nesting depth and reject lone UTF-16 surrogates."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+        if isinstance(node, str):
+            if _SURROGATE_RE.search(node):
+                raise ValueError("JSON string contains invalid lone UTF-16 surrogate")
+        elif isinstance(node, dict):
+            next_depth = depth + 1
+            for k, v in node.items():
+                if isinstance(k, str) and _SURROGATE_RE.search(k):
+                    raise ValueError("JSON key contains invalid lone UTF-16 surrogate")
+                stack.append((v, next_depth))
+        elif isinstance(node, list):
+            next_depth = depth + 1
+            for item in node:
+                stack.append((item, next_depth))
+    return value
+
+
+def _parse_strict_json(raw: str | bytes, *, max_depth: int = _MAX_JSON_DEPTH) -> Any:
+    """Parse RFC 8259 strict JSON (no NaN/Infinity, bounded depth, no lone surrogates)."""
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    parsed = json.loads(text, parse_constant=_reject_nonfinite_json)
+    return _validate_json_value(parsed, max_depth=max_depth)
 
 
 class OpenEnvHealthResponse(BaseModel):
@@ -955,7 +990,7 @@ def create_openenv_app(
         content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         if body_bytes and path != "/mcp" and (content_type == "application/json" or content_type.endswith("+json")):
             try:
-                json.loads(body_bytes.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+                _parse_strict_json(body_bytes)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
                 return JSONResponse(
                     status_code=422,
@@ -964,20 +999,31 @@ def create_openenv_app(
 
         return await call_next(request)
 
-    def _sanitize_for_json(val: Any) -> Any:
-        if val is None or isinstance(val, (bool, int, str)):
+    def _sanitize_for_json(val: Any, *, _depth: int = 0, _max_depth: int = 32) -> Any:
+        if _depth >= _max_depth:
+            return "<max depth exceeded>"
+        if val is None or isinstance(val, (bool, int)):
             return val
+        if isinstance(val, str):
+            return val.encode("utf-8", errors="replace").decode("utf-8") if _SURROGATE_RE.search(val) else val
         if isinstance(val, float):
             return val if math.isfinite(val) else str(val)
         if isinstance(val, (bytes, bytearray)):
             return val.decode("utf-8", errors="replace")
         if isinstance(val, dict):
-            return {str(k): _sanitize_for_json(v) for k, v in val.items()}
+            return {
+                _sanitize_for_json(str(k), _depth=_depth + 1, _max_depth=_max_depth): _sanitize_for_json(
+                    v, _depth=_depth + 1, _max_depth=_max_depth
+                )
+                for k, v in val.items()
+            }
         if isinstance(val, (list, tuple, set, frozenset)):
-            return [_sanitize_for_json(v) for v in val]
+            return [_sanitize_for_json(v, _depth=_depth + 1, _max_depth=_max_depth) for v in val]
         if isinstance(val, BaseException):
-            return str(val)
-        return str(val)
+            s = str(val)
+            return s.encode("utf-8", errors="replace").decode("utf-8") if _SURROGATE_RE.search(s) else s
+        s = str(val)
+        return s.encode("utf-8", errors="replace").decode("utf-8") if _SURROGATE_RE.search(s) else s
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1778,7 +1824,7 @@ def create_openenv_app(
             bound_sid = _resolve_session_id(x_session_id, session_id)
         try:
             body = await request_raw.body()
-            request_dict = json.loads(body, parse_constant=_reject_nonfinite_json)
+            request_dict = _parse_strict_json(body)
             if not isinstance(request_dict, dict):
                 return JSONResponse(
                     content=_jsonrpc_error(-32600, "Invalid Request: body must be a JSON object")
@@ -1838,7 +1884,7 @@ def create_openenv_app(
                     await websocket.send_text(json.dumps(err, allow_nan=False))
                     continue
                 try:
-                    request_dict = json.loads(raw_message, parse_constant=_reject_nonfinite_json)
+                    request_dict = _parse_strict_json(raw_message)
                     if not isinstance(request_dict, dict):
                         raise ValueError("JSON-RPC payload must be an object.")
                     rpc_req = _JsonRpcRequest.model_validate(request_dict)
@@ -1929,7 +1975,7 @@ def create_openenv_app(
                     continue
 
                 try:
-                    message_dict = json.loads(raw_message, parse_constant=_reject_nonfinite_json)
+                    message_dict = _parse_strict_json(raw_message)
                 except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                     err = _ws_error_frame(f"Invalid JSON: {exc}", "INVALID_JSON")
                     await websocket.send_text(json.dumps(err, allow_nan=False))
@@ -2239,7 +2285,7 @@ def _load_openenv_core_classes() -> tuple[type[Any], type[Any], type[Any], type[
                 text = v.strip()
                 if not text:
                     return {}
-                parsed = json.loads(text, parse_constant=_reject_nonfinite_json)
+                parsed = _parse_strict_json(text)
                 if not isinstance(parsed, dict):
                     raise ValueError("arguments JSON string must decode to a JSON object")
                 return parsed

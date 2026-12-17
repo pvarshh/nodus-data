@@ -494,3 +494,79 @@ Path({str(shortcut_final)!r}).write_text(json.dumps(runner.state), encoding="utf
         assert "Traceback" not in p_cinit.stderr
     finally:
         (bundle / "environment" / "initial_state.json").write_text(orig_init_text, encoding="utf-8")
+
+
+def test_openenv_rejects_lone_surrogates_and_deep_nesting_without_500() -> None:
+    """Hostile lone UTF-16 surrogates and deeply nested JSON must fail with 422/-32700, never 500."""
+    from fastapi.testclient import TestClient
+
+    from env_factory import EnterpriseToolUsePlugin, create_openenv_app
+
+    app = create_openenv_app(EnterpriseToolUsePlugin())
+    client = TestClient(app, raise_server_exceptions=False)
+
+    # Establish a valid session first
+    r_init = client.post("/reset", json={"seed": 1, "difficulty": 1}, headers={"X-Session-Id": "hardening-1"})
+    assert r_init.status_code == 200
+
+    # 1. Lone UTF-16 surrogates in values and keys across HTTP endpoints
+    surrogate_payloads = [
+        rb'{"action": {"tool": "x", "arguments": {"a": "\u0000\u001f\u202e\ud800"}}}',
+        rb'{"action": {"tool": "x", "arguments": {"bad\udfffkey": "v"}}}',
+    ]
+    for body in surrogate_payloads:
+        for ep in ("/reset", "/step", "/verify", "/snapshot", "/restore"):
+            r = client.post(
+                ep,
+                content=body,
+                headers={"Content-Type": "application/json", "X-Session-Id": "hardening-1"},
+            )
+            assert r.status_code == 422, f"Expected 422 on {ep}, got {r.status_code}: {r.text}"
+        r_mcp = client.post(
+            "/mcp",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Session-Id": "hardening-1"},
+        )
+        assert r_mcp.status_code == 200
+        assert r_mcp.json()["error"]["code"] == -32700
+
+    # Session must remain intact and snapshottable (no poisoned action_history)
+    r_snap = client.post("/snapshot", headers={"X-Session-Id": "hardening-1"})
+    assert r_snap.status_code == 200
+
+    # 2. Deeply nested JSON (500 levels) across HTTP endpoints
+    for payload in ('{"a":' * 500 + "1" + "}" * 500, "[" * 500 + "1" + "]" * 500):
+        raw = payload.encode("utf-8")
+        for ep in ("/reset", "/step", "/restore"):
+            r = client.post(
+                ep,
+                content=raw,
+                headers={"Content-Type": "application/json", "X-Session-Id": "hardening-1"},
+            )
+            assert r.status_code == 422, f"Expected 422 on deep {ep}, got {r.status_code}: {r.text}"
+        r_mcp = client.post("/mcp", content=raw, headers={"Content-Type": "application/json"})
+        assert r_mcp.status_code == 200
+        assert r_mcp.json()["error"]["code"] == -32700
+
+    # 3. WebSocket /ws rejects lone surrogates and deep nesting cleanly
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "reset", "data": {"seed": 1, "difficulty": 1}}))
+        assert json.loads(ws.receive_text())["type"] == "observation"
+        ws.send_text(r'{"type":"step","data":{"tool":"x","arguments":{"a":"\ud800"}}}')
+        msg1 = json.loads(ws.receive_text())
+        assert msg1["type"] == "error" and msg1["data"]["code"] == "INVALID_JSON"
+        ws.send_text('{"type":"step","data":{"tool":"x","arguments":' + '{"a":' * 500 + "1" + "}" * 500 + "}}")
+        msg2 = json.loads(ws.receive_text())
+        assert msg2["type"] == "error" and msg2["data"]["code"] == "INVALID_JSON"
+        ws.send_text(json.dumps({"type": "close"}))
+
+    # 4. WebSocket /mcp rejects lone surrogates and deep nesting with -32700
+    with client.websocket_connect("/mcp") as ws:
+        ws.send_text(r'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":"\ud800"}}}')
+        m1 = json.loads(ws.receive_text())
+        assert m1["error"]["code"] == -32700
+        ws.send_text('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"x","arguments":' + '{"a":' * 500 + "1" + "}" * 500 + "}}")
+        m2 = json.loads(ws.receive_text())
+        assert m2["error"]["code"] == -32700
+
+    assert client.delete("/sessions/hardening-1").status_code == 200
