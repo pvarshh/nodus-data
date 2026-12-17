@@ -288,24 +288,24 @@ class _MockLLMServer:
 
 
 def test_resolve_api_key_precedence_and_missing_error() -> None:
-    # NODUS_EVAL_OPENROUTER_API_KEY takes precedence over OPENROUTER_API_KEY
+    # ENV_FACTORY_EVAL_OPENROUTER_API_KEY takes precedence over OPENROUTER_API_KEY
     cfg = LLMModelConfig(model="openai/gpt-4o-mini", provider="openrouter")
     assert (
         resolve_api_key(
             cfg,
             env={
-                "NODUS_EVAL_OPENROUTER_API_KEY": "nodus-key-1",
+                "ENV_FACTORY_EVAL_OPENROUTER_API_KEY": "eval-key-1",
                 "OPENROUTER_API_KEY": "legacy-key-2",
             },
         )
-        == "nodus-key-1"
+        == "eval-key-1"
     )
     assert resolve_api_key(cfg, env={"OPENROUTER_API_KEY": "legacy-key-2"}) == "legacy-key-2"
 
     # Missing cloud key raises MissingAPIKeyError naming both env vars
     with pytest.raises(MissingAPIKeyError) as exc_info:
         resolve_api_key(cfg, env={})
-    assert "NODUS_EVAL_OPENROUTER_API_KEY" in str(exc_info.value)
+    assert "ENV_FACTORY_EVAL_OPENROUTER_API_KEY" in str(exc_info.value)
     assert "OPENROUTER_API_KEY" in str(exc_info.value)
 
     # Custom base_url allows keyless local endpoint

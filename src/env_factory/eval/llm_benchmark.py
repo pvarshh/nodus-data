@@ -37,11 +37,11 @@ PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 PROVIDER_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
-    "openrouter": ("NODUS_EVAL_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
-    "openai": ("NODUS_EVAL_OPENAI_API_KEY", "OPENAI_API_KEY"),
-    "anthropic": ("NODUS_EVAL_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
-    "gemini": ("NODUS_EVAL_GEMINI_API_KEY", "GEMINI_API_KEY"),
-    "openai_compat": ("NODUS_EVAL_OPENAI_API_KEY", "OPENAI_API_KEY"),
+    "openrouter": ("ENV_FACTORY_EVAL_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
+    "openai": ("ENV_FACTORY_EVAL_OPENAI_API_KEY", "OPENAI_API_KEY"),
+    "anthropic": ("ENV_FACTORY_EVAL_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    "gemini": ("ENV_FACTORY_EVAL_GEMINI_API_KEY", "GEMINI_API_KEY"),
+    "openai_compat": ("ENV_FACTORY_EVAL_OPENAI_API_KEY", "OPENAI_API_KEY"),
 }
 
 FAILURE_CATEGORIES: tuple[str, ...] = (
