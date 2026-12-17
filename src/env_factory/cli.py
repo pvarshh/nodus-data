@@ -418,7 +418,10 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from env_factory import __version__
+
     parser = argparse.ArgumentParser(prog="env-factory", description="Unified Environment Factory CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="List registered vertical plugins.")

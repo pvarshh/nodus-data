@@ -1,13 +1,37 @@
 [build-system]
-requires = ["setuptools>=66.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "env-factory"
 version = "0.1.0"
 description = "Unified Environment Factory (Base) for synthetic RL environments with deterministic verification, reviewed regression suites, and automated quality gating."
-readme = "README.md"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = [
+    "reinforcement-learning",
+    "rl",
+    "environments",
+    "verification",
+    "benchmarking",
+    "mcp",
+    "gymnasium",
+    "agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 # M2: kept minimal so a bare `pip install env-factory` (no extras) works inside slim/minimal
 # containers that only need EnvRunner + CompositeVerifier + Touchstone regression (no HTTP server,
 # Gymnasium, or MCP stack); env_factory/__init__.py already lazy-imports every adapter that needs
@@ -22,15 +46,16 @@ dependencies = [
 env-factory = "env_factory.cli:main"
 
 [project.optional-dependencies]
-# Native ecosystem adapters: Gymnasium, MCP, FastAPI/HTTP, WebSockets. Required to use
-# GymnasiumEnvAdapter, MCPToolBridge, create_openenv_app/create_regression_app, and SkyRL/OpenEnv
-# wire-protocol servers; not required for core EnvRunner/CompositeVerifier/Touchstone CLI usage.
+# Native ecosystem adapters: Gymnasium, MCP, FastAPI/HTTP, WebSockets, and local workspace server.
+# Required to use GymnasiumEnvAdapter, MCPToolBridge, create_openenv_app/create_regression_app,
+# and SkyRL/OpenEnv wire-protocol servers; not required for core EnvRunner/CompositeVerifier/CLI usage.
 adapters = [
     "gymnasium>=1.0",
     "mcp>=1.0",
     "fastapi>=0.110",
     "httpx>=0.27",
     "websockets>=14.0",
+    "uvicorn>=0.29",
 ]
 openenv = [
     "openenv-core>=0.2.0",
@@ -41,6 +66,10 @@ dev = [
     "pytest>=8.0",
     "hypothesis>=6.100",
     "uvicorn>=0.29",
+]
+release = [
+    "build>=1.2",
+    "twine>=6.1",
 ]
 # Convenience "everything" extra for local development and CI, equivalent to installing
 # adapters + openenv + dev together.
@@ -59,6 +88,9 @@ all = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+env_factory = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
