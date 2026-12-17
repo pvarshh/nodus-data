@@ -925,3 +925,76 @@ def test_m4_and_l4_gymnasium_utf8_text_action_space_and_patterned_dummy_args() -
     for _ in range(10):
         args = _dummy_args_for_schema(patterned_tool, rng)
         jsonschema.validate(instance=args, schema=patterned_tool.input_schema)
+
+
+def test_plugin_module_cli_parity_pipeline_audit_and_eval_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify --plugin-module works consistently across pipeline, eval-llm, and regression audit-grader."""
+    # 1. regression audit-grader --plugin-module on an unregistered plugin import path
+    rc_audit = cli_main(
+        [
+            "regression",
+            "audit-grader",
+            "--plugin-module",
+            "env_factory.plugins.ledger_ops:LedgerOpsPlugin",
+        ]
+    )
+    assert rc_audit == 0
+    audit_payload = json.loads(capsys.readouterr().out)
+    assert audit_payload["verdict"] == "pass"
+
+    # 2. Invalid --plugin-module in regression subcommands returns clean JSON error + EXIT_CONFIG_ERROR (4)
+    rc_bad = cli_main(
+        [
+            "regression",
+            "audit-grader",
+            "--plugin-module",
+            "nonexistent_plugin_pkg_for_test:MissingPlugin",
+        ]
+    )
+    assert rc_bad == 4
+    bad_err = json.loads(capsys.readouterr().err)
+    assert "error" in bad_err
+
+    # 3. pipeline --plugin-module delivers a verified bundle
+    out_dir = tmp_path / "pipe_out"
+    rc_pipe = cli_main(
+        [
+            "pipeline",
+            "--plugin-module",
+            "env_factory.plugins.ledger_ops:LedgerOpsPlugin",
+            "--output-dir",
+            str(out_dir),
+            "--train-per-tier",
+            "2",
+            "--val-per-tier",
+            "1",
+            "--test-per-tier",
+            "1",
+        ]
+    )
+    assert rc_pipe == 0
+    pipe_payload = json.loads(capsys.readouterr().out)
+    assert pipe_payload["pipeline_passed"] is True
+    assert pipe_payload["domain"] == "ledger_ops"
+
+    # 4. eval-llm --plugin-module resolves the plugin cleanly (fails only on missing API key, not argparse)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    rc_eval = cli_main(
+        [
+            "eval-llm",
+            "--plugin-module",
+            "env_factory.plugins.ledger_ops:LedgerOpsPlugin",
+            "--models",
+            "openai:gpt-4o-mini",
+            "--tasks-per-tier",
+            "1",
+            "--difficulties",
+            "1",
+        ]
+    )
+    assert rc_eval == 2
+    eval_err = json.loads(capsys.readouterr().err)
+    assert "error" in eval_err
+    assert "unrecognized arguments" not in eval_err["error"]
