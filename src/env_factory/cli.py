@@ -185,6 +185,12 @@ def _add_regression_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     ga_grp.add_argument("--answer-command", default=None, help="Command reading {response, ground_truth} JSON on stdin.")
     ga_grp.add_argument("--coding-spec", default=None, help="Path to a CodingTaskAuditSpec JSON file.")
     ga_grp.add_argument("--plugin", dest="audit_plugin_domain", default=None, help="Audit a registered VerticalPlugin verifier.")
+    ga_grp.add_argument(
+        "--plugin-module",
+        dest="audit_plugin_module",
+        default=None,
+        help="Audit an unregistered VerticalPlugin verifier directly via 'module.path:ClassName'.",
+    )
     p_ga.add_argument("--ground-truth", default="42")
     p_ga.add_argument("--answer-format", choices=["boxed", "answer_line", "gsm8k", "plain"], default="boxed")
 
@@ -363,6 +369,8 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
                 )
             elif args.audit_plugin_domain:
                 report = audit_plugin_verifier(reg.get(args.audit_plugin_domain))
+            elif getattr(args, "audit_plugin_module", None):
+                report = audit_plugin_verifier(load_plugin_by_import_path(args.audit_plugin_module))
             else:
                 spec_data = json.loads(Path(args.coding_spec).read_text(encoding="utf-8"))
                 report = audit_coding_task_grader(CodingTaskAuditSpec.model_validate(spec_data))
@@ -402,7 +410,7 @@ def _handle_regression(args: argparse.Namespace, reg: PluginRegistry) -> int:
     except SuiteStoreError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return EXIT_CONFIG_ERROR
-    except (KeyError, ValueError, FileNotFoundError) as exc:
+    except (KeyError, ValueError, FileNotFoundError, TypeError, ImportError, AttributeError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return EXIT_CONFIG_ERROR
 
@@ -459,6 +467,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Generate and verify a full lab-ready RL dataset, Touchstone audit, and runtime bundle for a plugin.",
     )
     p_pipe.add_argument("domain", default="enterprise_tool_use", nargs="?")
+    p_pipe.add_argument(
+        "--plugin-module",
+        default=None,
+        help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
+    )
     p_pipe.add_argument("--output-dir", required=True, help="Target directory for deliverable bundle artifacts.")
     p_pipe.add_argument("--train-per-tier", type=int, default=15)
     p_pipe.add_argument("--val-per-tier", type=int, default=5)
@@ -471,6 +484,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Run a live multi-model tool-calling LLM benchmark against a plugin.",
     )
     p_eval.add_argument("domain", default="enterprise_tool_use", nargs="?")
+    p_eval.add_argument(
+        "--plugin-module",
+        default=None,
+        help="Load an unregistered plugin directly via 'module.path:ClassName' instead of a registered domain.",
+    )
     p_eval.add_argument(
         "--models",
         required=True,
