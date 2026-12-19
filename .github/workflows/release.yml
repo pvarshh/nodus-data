@@ -133,9 +133,11 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build-and-verify.outputs.tag }}
           PKG_VERSION: ${{ needs.build-and-verify.outputs.version }}
           IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/env_factory-*.whl dist/env_factory-*.tar.gz dist/SHA256SUMS.txt --clobber
@@ -148,6 +150,7 @@ jobs:
               dist/env_factory-*.whl \
               dist/env_factory-*.tar.gz \
               dist/SHA256SUMS.txt \
+              --target "$TARGET_SHA" \
               --title "env-factory ${PKG_VERSION}" \
               --generate-notes \
               $PRERELEASE_FLAG
